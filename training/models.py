@@ -18,7 +18,6 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import AutoConfig, AutoModel
 
 from opengop.phonemes import VOCAB_SIZE
 from opengop.scorer import PHONE_FEATURE_DIM
@@ -38,6 +37,8 @@ class OpenGOPBackboneCTC(nn.Module):
         pretrained: bool = True,
     ):
         super().__init__()
+        from transformers import AutoConfig, AutoModel
+
         self.backbone_id = backbone_id
         self.vocab_size = vocab_size
 

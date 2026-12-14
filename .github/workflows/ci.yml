@@ -19,7 +19,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev,demo]"
-          pip install onnx scikit-learn
+          pip install onnx onnxscript scikit-learn transformers
           pip install --index-url https://download.pytorch.org/whl/cpu torch
       - name: Run ruff lint check
         run: ruff check src tests demo
