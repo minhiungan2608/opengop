@@ -1,0 +1,74 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #f8fafc;
+  --bg-panel: #ffffff;
+  --bg-subtle: #f1f5f9;
+  --border: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --ink: #0f172a;
+  --ink-muted: #475569;
+  --accent: #0b6e6e;
+  --accent-hover: #085555;
+  --accent-soft: #e6f4f3;
+
+  --good-ink: #0d6e46;
+  --good-bg: #e7f7ef;
+  --good-border: #a7e3c5;
+
+  --fair-ink: #925400;
+  --fair-bg: #fef4de;
+  --fair-border: #f7d694;
+
+  --poor-ink: #b42318;
+  --poor-bg: #feeceb;
+  --poor-border: #f8b4af;
+}
+
+.dark {
+  --bg-canvas: #0f1419;
+  --bg-panel: #161d24;
+  --bg-subtle: #1e2730;
+  --border: #26313d;
+  --border-strong: #374657;
+  --ink: #f1f5f9;
+  --ink-muted: #94a3b8;
+  --accent: #2dd4bf;
+  --accent-hover: #5eead4;
+  --accent-soft: #132e2e;
+
+  --good-ink: #6ee7b7;
+  --good-bg: #0f2920;
+  --good-border: #1d5c44;
+
+  --fair-ink: #fcd34d;
+  --fair-bg: #2b210e;
+  --fair-border: #664912;
+
+  --poor-ink: #fca5a5;
+  --poor-bg: #2e1416;
+  --poor-border: #7a2626;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background-color: var(--bg-canvas);
+  color: var(--ink);
+  font-family: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-mono-phonetic {
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

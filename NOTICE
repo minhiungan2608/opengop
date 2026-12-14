@@ -1,0 +1,36 @@
+OpenGOP — Open-Source Kaldi-Free English Pronunciation Assessment
+Copyright (c) 2026 OpenGOP Contributors
+
+Licensed under the Apache License, Version 2.0 (the "License").
+
+===========================================================================
+THIRD-PARTY ATTRIBUTIONS & PROVENANCE
+===========================================================================
+
+1. CMU Pronouncing Dictionary (cmusphinx/cmudict)
+   - Bundled in: src/opengop/data/cmudict.json.gz
+   - License: BSD-2-Clause (Copyright (C) 1993-2015 Carnegie Mellon University)
+   - Full license text preserved in: src/opengop/data/CMUDICT_LICENSE.txt
+   - Source: https://github.com/cmusphinx/cmudict
+
+2. Pretrained Speech Encoders (Track 1 — Commercial-Safe Apache-2.0)
+   - facebook/hubert-base-ls960 — Apache-2.0 (Meta AI / Fairseq)
+   - ntu-spml/distilhubert — Apache-2.0 (NTU Speech Processing & ML Lab)
+
+3. Training Corpora Attribution (Track 1 — Commercial-Safe CC-BY-4.0)
+   - LibriSpeech ASR Corpus (Panayotov et al., ICASSP 2015) — CC-BY-4.0
+     https://www.openslr.org/12
+   - speechocean762 Corpus (Zhang et al., Interspeech 2021) — CC-BY-4.0
+     https://www.openslr.org/101
+
+4. Optional Research Track (Track 2 — Strictly Separated Non-Commercial)
+   - Any separately distributed Track 2 checkpoints fine-tuned with L2-ARCTIC
+     (Zhao et al., Interspeech 2018; Vietnamese speakers HQTV, PNV, THV, TLV)
+     are distributed separately under CC-BY-NC-4.0 and are NOT merged into
+     Track 1 Apache-2.0 weights.
+
+5. Methodological Inspiration
+   - Segmentation-Free & CTC-Based Goodness of Pronunciation (Cao et al.,
+     Interspeech 2024 / IEEE TASLP 2025)
+   - GOPT: Transformer-Based Multi-Aspect Multi-Granularity Pronunciation
+     Assessment (Gong et al., ICASSP 2022)
