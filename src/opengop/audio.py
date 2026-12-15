@@ -95,7 +95,7 @@ def chunk_audio(
     overlap_sec: float = 0.0,
     max_chunks: int = 16,
 ) -> list[np.ndarray]:
-    """Slice long-form audio (e.g., 480s IELTS mocks) into bounded windows."""
+    """Slice long-form spontaneous speech (e.g., up to 480s) into bounded windows."""
     chunk_len = int(chunk_sec * TARGET_SR)
     hop_len = max(1, int((chunk_sec - overlap_sec) * TARGET_SR))
     if len(wav) == 0:

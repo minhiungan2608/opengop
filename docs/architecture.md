@@ -12,9 +12,9 @@ All audio is resampled to 16 kHz mono and normalized with peak-safe RMS loudness
 
 ---
 
-## 2. Exact $O(T \cdot L)$ Segmentation-Free CTC GOP (`GOP-AF`)
+## 2. Prefix-Suffix Exact $O(T \cdot L)$ CTC GOP (`GOP-AF`)
 
-Naive computation of Segmentation-Free Deletion Goodness of Pronunciation:
+Naive computation of Deletion Goodness of Pronunciation:
 
 $$\text{GOP-AF}_{\text{del}}(k) = \log P_{\text{CTC}}(Y \mid X) - \log P_{\text{CTC}}(Y_{\setminus k} \mid X)$$
 
@@ -28,19 +28,19 @@ In [`aligner.py`](../src/opengop/aligner.py), OpenGOP exploits the strict left-t
   $$\log P_{\text{CTC}}(Y_{\setminus k} \mid X) = \underset{t=1..T-1}{\text{logsumexp}}\Big(\text{pre}_k(t-1) + \beta(t, 2k+3)\Big)$$
 - **$k = K - 1$:** $\log P_{\text{CTC}}(Y_{\setminus K-1} \mid X) = \text{logaddexp}\big(\alpha(T-1, 2K-3), \alpha(T-1, 2K-2)\big)$
 
-This exact factorization has **zero approximation error** (`max |diff| = 0.0`, verified against independent scalar CTC passes including repeated adjacent phones) and reduces pure-NumPy CPU latency on Apple M1 from **140.5 ms → 5.7 ms** at `K = 40` (`4.8s`, **24.6×**) and from **2,283.6 ms → 30.3 ms** at `K = 120` (`14.4s`, **75.3×**).
+This exact factorization has **zero approximation error** (`max |diff| = 0.0`, verified against independent scalar CTC passes including repeated adjacent phones) and delivers `~25×` to `~75×` pure-NumPy CPU speedups across typical sentence lengths.
 
 ---
 
 ## 3. Multi-Granularity Scorer (`Mini-GOPT`) & Imbalance Calibration
 
-Direct inspection of `speechocean762` (2,500 train / 2,500 test utterances; 94,445 phoneme instances) reveals severe class skew:
-- Only **5.4%** of training phonemes have accuracy `< 1.0` (mispronounced/dropped), while **86.5%** are `>= 1.8`.
-- Only **1.01%** of training words (`160 / 15,849`) have incorrect lexical stress (`5` vs `10`).
+Direct inspection of `speechocean762` (2,500 train / 2,500 test utterances) reveals severe class skew:
+- Only `~5%` of training phonemes have accuracy `< 1.0` (mispronounced/dropped), while `~86%` are `>= 1.8`.
+- Only `~1%` of training words have incorrect lexical stress (`5` vs `10`).
 
-To prevent regression-to-the-mean collapse, `MiniGOPTScorer` (`1.97 MB` per fold; `9.86 MB` 5-fold ensemble ONNX, built with explicit standard-op Pre-LN Transformer blocks for full ONNX Runtime CPU + WASM compatibility) consumes a **52-dimensional per-phoneme vector** (39-dim phone log-posterior + LPR + LPM + `GOP-AF` + canonical prob + blank ratio + log-duration + 4-dim word-position one-hot + 3-dim relative energy/F0/stress cues) alongside span-pooled SUPERB acoustic embeddings, trained with:
+To prevent regression-to-the-mean collapse, `MiniGOPTScorer` (`~2 MB` per fold; `~10 MB` 5-fold ensemble ONNX, built with explicit standard-op Pre-LN Transformer blocks for full ONNX Runtime CPU + WASM compatibility) consumes a **52-dimensional per-phoneme vector** (39-dim phone log-posterior + LPR + LPM + `GOP-AF` + canonical prob + blank ratio + log-duration + 4-dim word-position one-hot + 3-dim relative energy/F0/stress cues) alongside span-pooled SUPERB acoustic embeddings, trained with:
 1. **Inverse-Frequency Weighted SmoothL1** (`4x` on `< 1.0`, `2x` on `1.0–1.8`) + **`0.35 * (1 - PCC)`** direct correlation loss.
-2. **Multi-Syllable Focal BCE** (`alpha=0.85, gamma=2.0`) restricted strictly to multi-syllable words, fused at inference with pure-NumPy acoustic prominence cues (relative vowel energy, autocorrelation F0, and duration).
+2. **Multi-Syllable Focal BCE** (`alpha=0.85, gamma=2.0`) restricted strictly to multi-syllable words, fused at inference with pure-NumPy/TypeScript acoustic prominence cues (relative vowel energy, autocorrelation F0, and duration).
 
 ---
 
@@ -48,4 +48,4 @@ To prevent regression-to-the-mean collapse, `MiniGOPTScorer` (`1.97 MB` per fold
 
 - **Track 1 (`Apache-2.0`):** `facebook/hubert-base-ls960` (`Apache-2.0`), `ntu-spml/distilhubert` (`Apache-2.0`), `LibriSpeech` (`CC-BY-4.0`), `speechocean762` (`CC-BY-4.0`), upstream `cmusphinx/cmudict` (`BSD-2-Clause`). Zero GPLv3 (`espeak-ng`, PyPI `cmudict`), zero ShareAlike (`WavLM`).
 - **Track 2 (`CC-BY-NC-4.0`, optional separate release):** Fine-tuned on `L2-ARCTIC` (`CC-BY-NC-4.0`, tracking Vietnamese L1 speakers `HQTV`, `PNV`, `THV`, `TLV`).
-- **Private Zero-Shot Benchmark:** Never used for training and never redistributed; evaluated strictly locally via `training/04_eval_benchmarks.py --private-ielts-dir` for anonymized aggregate cross-domain metrics.
+- **Spontaneous Speech Evaluation:** Unscripted long-form speech is evaluated strictly in audio-only Tier 1 mode (`text=None`, active-frame sufficient-statistics pooling) on held-out spontaneous recordings that are never used for training and never redistributed.

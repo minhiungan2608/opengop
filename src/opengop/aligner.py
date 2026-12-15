@@ -4,8 +4,8 @@ Implements modern end-to-end CTC pronunciation scoring in pure NumPy (< 5 ms/sen
 1. Viterbi CTC Forced Alignment -> exact 20 ms frame spans [start, end) per phoneme & word.
 2. Multi-pronunciation variant selection -> selects each word's valid CMUdict variant with
    highest CTC likelihood so speakers are never penalized for valid US/UK or weak/strong forms.
-3. Exact vectorized CTC Forward Log-Likelihood & Segmentation-Free Deletion GOP (GOP-AF)
-   inspired by Cao et al. (Interspeech 2024 / IEEE TASLP 2025):
+3. Exact vectorized CTC Forward Log-Likelihood & Deletion GOP (GOP-AF)
+   inspired by Cao et al. (Interspeech 2024 / IEEE TASLP 2026):
        GOP-AF_del(k) = log P_CTC(Y | X) - log P_CTC(Y \\ {k} | X)
    Surgically detects dropped final consonants (/t, d, s, z, k, l/) and omitted syllables.
 4. Classic frame-level CTC-GOP features (LPR, LPM, competing phone q*, blank ratio,
@@ -141,6 +141,20 @@ def ctc_forward_loglik(
     return float(np.logaddexp(alpha[L - 1], alpha[L - 2]))
 
 
+def min_ctc_frames(target_ids: Sequence[int]) -> int:
+    """Minimum number of acoustic frames T >= K + r required for a valid CTC path.
+
+    Here K = len(target_ids) and r is the number of adjacent repeated target labels
+    (target_ids[i] == target_ids[i + 1]), each of which requires at least one separating
+    CTC blank frame.
+    """
+    K = len(target_ids)
+    if K == 0:
+        return 0
+    repeats = sum(1 for i in range(K - 1) if target_ids[i] == target_ids[i + 1])
+    return K + repeats
+
+
 def _logsumexp_1d(arr: np.ndarray) -> float:
     m = float(np.max(arr))
     if m <= NEG_INF * 0.5:
@@ -153,15 +167,14 @@ def compute_batched_gop_af(
     target_ids: Sequence[int],
     blank_id: int = BLANK_ID,
 ) -> tuple[float, np.ndarray]:
-    """Compute exact CTC log-likelihood and Segmentation-Free GOP-AF in O(T * L) time.
+    """Compute exact CTC log-likelihood and Deletion GOP (GOP-AF) in O(T * L) time.
 
     Uses an exact Prefix-Suffix Forward-Backward factorization over the monotonic CTC DAG:
         GOP-AF[k] = log P_CTC(Y | X) - log P_CTC(Y \\ {k} | X)
 
-    Because every valid CTC alignment of Y \\ {k} enters p_{k+1} for the first time at a
-    unique timestep t, a single forward pass (alpha) + single backward pass (beta) recovers
-    all K exact deletion log-likelihoods in O(T * L) instead of O(K * T * L) — ~25x faster
-    with zero approximation error.
+    Feasibility condition: requires T >= K + r (see `min_ctc_frames`), where r is the
+    number of adjacent repeated phonemes. When T < K + r no valid CTC path exists for Y;
+    returns (NEG_INF, zeros(K)) so sentinel -1e30 values never corrupt downstream features.
 
     Returns:
         (full_loglik, gop_af) where gop_af has shape (K,).
@@ -169,12 +182,15 @@ def compute_batched_gop_af(
     lp = np.asarray(log_probs, dtype=np.float64)
     T = lp.shape[0]
     K = len(target_ids)
-    if K == 0 or T == 0:
+    min_frames = min_ctc_frames(target_ids)
+    if K == 0 or T == 0 or min_frames > T:
         return NEG_INF, np.zeros(K, dtype=np.float32)
 
     if K == 1:
         full_ll = ctc_forward_loglik(lp, target_ids, blank_id=blank_id)
         del_ll = float(np.sum(lp[:, blank_id]))
+        if full_ll <= NEG_INF * 0.5 or del_ll <= NEG_INF * 0.5:
+            return NEG_INF, np.zeros(1, dtype=np.float32)
         return full_ll, np.array([full_ll - del_ll], dtype=np.float32)
 
     L = 2 * K + 1
@@ -208,6 +224,8 @@ def compute_batched_gop_af(
         alpha[t] = merged + lp[t, S]
 
     full_ll = float(np.logaddexp(alpha[T - 1, L - 1], alpha[T - 1, L - 2]))
+    if full_ll <= NEG_INF * 0.5:
+        return NEG_INF, np.zeros(K, dtype=np.float32)
 
     # 2. Single O(T * L) Backward pass (inclusive of emission at t)
     beta = np.full((T, L), NEG_INF, dtype=np.float64)
@@ -249,7 +267,8 @@ def compute_batched_gop_af(
     # k = K - 1: delete last phone p_{K-1} -> terminal states are p_{K-2} (2K-3) or blank (2K-2)
     del_lls[K - 1] = float(np.logaddexp(alpha[T - 1, 2 * K - 3], alpha[T - 1, 2 * K - 2]))
 
-    gop_af = (full_ll - del_lls).astype(np.float32)
+    invalid = del_lls <= NEG_INF * 0.5
+    gop_af = np.where(invalid, 0.0, full_ll - del_lls).astype(np.float32)
     return full_ll, gop_af
 
 
@@ -260,8 +279,8 @@ def ctc_viterbi_align(
 ) -> tuple[list[tuple[int, int]], float]:
     """Viterbi CTC forced alignment returning half-open frame spans [(start, end), ...].
 
-    Guaranteed to return exactly len(target_ids) monotonically ordered spans when T >= K
-    (and gracefully handles edge cases where T < K by interpolating spans).
+    Guaranteed to return exactly len(target_ids) monotonically ordered spans when T >= K + r
+    (and gracefully handles infeasible edge cases where T < K + r by interpolating spans).
     """
     lp = np.asarray(log_probs, dtype=np.float64)
     T = lp.shape[0]
@@ -271,10 +290,11 @@ def ctc_viterbi_align(
     if T == 0:
         return [(0, 0)] * K, NEG_INF
 
-    # Edge case: extremely short audio with fewer frames than target phones
-    if T < K:
+    # Edge case: audio too short to satisfy CTC feasibility T >= K + #adjacent_repeats
+    min_frames = min_ctc_frames(target_ids)
+    if min_frames > T:
         edges = np.linspace(0, T, K + 1).astype(int)
-        spans = [(int(edges[i]), max(int(edges[i]) + 1, int(edges[i + 1]))) for i in range(K)]
+        spans = [(int(edges[i]), min(T, max(int(edges[i]) + 1, int(edges[i + 1])))) for i in range(K)]
         return spans, NEG_INF
 
     L = 2 * K + 1

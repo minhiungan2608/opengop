@@ -65,6 +65,7 @@ export interface G2PWordPreview {
   text: string;
   ipa: string;
   phones: string[];
+  variants?: string[][];
   phone_ids?: number[];
   base_phones?: string[];
   stress_pattern?: number[];

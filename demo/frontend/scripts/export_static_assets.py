@@ -7,11 +7,14 @@ zero backend server:
   - demo/frontend/public/static/drills.json
       Exact `{"categories": ...}` schema of `GET /api/drills`, enriched with
       full G2P fields (`phone_ids`, `base_phones`, `stress_pattern`, `ipa`,
-      `phones`, `num_syllables`, `source`) so Browser WASM can score drills
-      immediately without any API call.
+      `phones`, `variants`, `num_syllables`, `source`) so Browser WASM can
+      score drills and select pronunciation variants without any API call.
   - demo/frontend/public/static/cmudict.json.gz
       Bundled BSD-2-Clause CMUdict (126,052 words, ~911 KB) copied from
       `src/opengop/data/cmudict.json.gz` for client-side custom-sentence G2P.
+  - demo/frontend/public/static/{CMUDICT_LICENSE.txt,NOTICE,LICENSE}
+      Required Apache-2.0 and BSD-2-Clause license/attribution notices bundled
+      directly alongside the redistributed static assets.
   - demo/frontend/public/api/health
       Static marker JSON so the SPA's startup `/api/health` probe returns
       HTTP 200 (zero 404 console noise on static hosts) while FastAPI's live
@@ -38,10 +41,13 @@ PUBLIC_DIR = REPO_ROOT / "demo" / "frontend" / "public"
 STATIC_OUT_DIR = PUBLIC_DIR / "static"
 API_OUT_DIR = PUBLIC_DIR / "api"
 CMUDICT_SRC = SRC_DIR / "opengop" / "data" / "cmudict.json.gz"
+CMUDICT_LICENSE_SRC = SRC_DIR / "opengop" / "data" / "CMUDICT_LICENSE.txt"
+NOTICE_SRC = REPO_ROOT / "NOTICE"
+LICENSE_SRC = REPO_ROOT / "LICENSE"
 
 
 def build_drills_payload(g2p: EnglishG2P) -> dict[str, Any]:
-    """Export all practice drills with full phoneme/IPA/stress metadata."""
+    """Export all practice drills with full phoneme/IPA/stress/variant metadata."""
     enriched: dict[str, list[dict[str, Any]]] = {}
     for category, items in PRACTICE_DRILLS.items():
         cat_items: list[dict[str, Any]] = []
@@ -55,6 +61,7 @@ def build_drills_payload(g2p: EnglishG2P) -> dict[str, Any]:
                             "text": w.text,
                             "ipa": w.ipa,
                             "phones": list(w.phones),
+                            "variants": [list(v) for v in w.variants],
                             "phone_ids": w.phone_ids,
                             "base_phones": w.base_phones,
                             "stress_pattern": w.stress_pattern,
@@ -71,8 +78,15 @@ def build_drills_payload(g2p: EnglishG2P) -> dict[str, Any]:
 
 def export_static_assets() -> None:
     """Generate all static assets under `demo/frontend/public/`."""
-    if not CMUDICT_SRC.is_file():
-        raise FileNotFoundError(f"Bundled CMUdict not found at {CMUDICT_SRC}")
+    required_files = [
+        ("Bundled CMUdict", CMUDICT_SRC),
+        ("CMUdict BSD-2-Clause license", CMUDICT_LICENSE_SRC),
+        ("Repository NOTICE", NOTICE_SRC),
+        ("Repository LICENSE", LICENSE_SRC),
+    ]
+    for label, path in required_files:
+        if not path.is_file():
+            raise FileNotFoundError(f"{label} not found at {path}")
 
     STATIC_OUT_DIR.mkdir(parents=True, exist_ok=True)
     API_OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -87,6 +101,14 @@ def export_static_assets() -> None:
 
     cmudict_out = STATIC_OUT_DIR / "cmudict.json.gz"
     shutil.copy2(CMUDICT_SRC, cmudict_out)
+
+    legal_copies = [
+        (CMUDICT_LICENSE_SRC, STATIC_OUT_DIR / "CMUDICT_LICENSE.txt"),
+        (NOTICE_SRC, STATIC_OUT_DIR / "NOTICE"),
+        (LICENSE_SRC, STATIC_OUT_DIR / "LICENSE"),
+    ]
+    for src_path, dst_path in legal_copies:
+        shutil.copy2(src_path, dst_path)
 
     health_marker = {
         "status": "static",
@@ -115,6 +137,8 @@ def export_static_assets() -> None:
         f"Copied   {cmudict_out.relative_to(REPO_ROOT)} "
         f"({cmudict_out.stat().st_size / 1024:.1f} KB)"
     )
+    for _, dst_path in legal_copies:
+        print(f"Copied   {dst_path.relative_to(REPO_ROOT)}")
     print(f"Wrote    {health_out.relative_to(REPO_ROOT)} (static mode marker)")
 
 

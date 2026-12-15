@@ -5,7 +5,7 @@ Supports three seamless operating modes with one unified API:
    Multi-granularity Phoneme + Word (+ Stress) + Utterance 4-axis scoring + L2 Coach.
 2. Stage-1 Zero-Shot Mode (CTC Encoder ONNX INT8 only):
    Kaldi-free CTC Viterbi + GOP-AF calibrated phoneme/word scoring + L2 Coach.
-3. Unscripted / Spontaneous Mode (text=None, e.g., long-form IELTS Speaking up to 480s):
+3. Unscripted / Spontaneous Mode (text=None, e.g., long-form spontaneous speech up to 480s):
    Chunked Tier 1 Audio-Only 4-axis Accuracy / Fluency / Prosody / Total assessment.
 """
 
@@ -153,7 +153,7 @@ def _compile_tier1_head(head_cfg: dict[str, Any]) -> dict[str, Any]:
             if key in cf:
                 cf[key] = np.ascontiguousarray(cf[key], dtype=np.float32)
         if "std" in cf:
-            cf["_inv_std"] = (1.0 / np.maximum(cf["std"], np.float32(1e-6))).astype(np.float32)
+            cf["_std_safe"] = np.maximum(cf["std"], np.float32(1e-6)).astype(np.float32, copy=False)
         compiled_folds.append(cf)
     return {
         "clamp_range": head_cfg.get("clamp_range", [0.0, 10.0]),
@@ -175,11 +175,11 @@ def predict_tier1_numpy_head(head_cfg: dict[str, Any], pooled_feat: np.ndarray) 
 
     for fold in folds:
         mu = fold["mean"] if isinstance(fold["mean"], np.ndarray) else np.asarray(fold["mean"], dtype=np.float32)
-        if "_inv_std" in fold:
-            x = (x_base - mu) * fold["_inv_std"]
+        if "_std_safe" in fold:
+            x = (x_base - mu) / fold["_std_safe"]
         else:
             sd = fold["std"] if isinstance(fold["std"], np.ndarray) else np.asarray(fold["std"], dtype=np.float32)
-            x = (x_base - mu) / np.maximum(sd, 1e-6)
+            x = (x_base - mu) / np.maximum(sd, np.float32(1e-6))
 
         w1 = fold["fc1_weight"] if isinstance(fold["fc1_weight"], np.ndarray) else np.asarray(fold["fc1_weight"], dtype=np.float32)
         b1 = fold["fc1_bias"] if isinstance(fold["fc1_bias"], np.ndarray) else np.asarray(fold["fc1_bias"], dtype=np.float32)
@@ -293,6 +293,129 @@ def build_phone_feature_matrix(
     return feats, embs, pids, word_stress_margin
 
 
+def extract_active_chunk_stats(
+    frames: np.ndarray,
+    prosody: dict[str, np.ndarray],
+    energy_threshold_db: float = -45.0,
+) -> dict[str, Any]:
+    """Compute exact float64 sufficient statistics (count, mean, M2) for one chunk.
+
+    Returns both active-speech stats (`energy_db > energy_threshold_db`) and all-frame
+    fallback stats so multiple chunks can be merged identically to global pooling via
+    Chan's parallel variance algorithm without train-serve skew or catastrophic cancellation.
+    """
+    T, D = frames.shape
+    e = prosody["energy_db"][:T]
+    if len(e) < T:
+        e = np.pad(e, (0, T - len(e)), constant_values=-60.0)
+    mask = e > energy_threshold_db
+    n_active = int(np.sum(mask))
+
+    all_f64 = np.asarray(frames, dtype=np.float64)
+    if T > 0:
+        mean_all = np.mean(all_f64, axis=0)
+        diff_all = all_f64 - mean_all
+        m2_all = np.sum(diff_all * diff_all, axis=0)
+    else:
+        mean_all = np.zeros(D, dtype=np.float64)
+        m2_all = np.zeros(D, dtype=np.float64)
+
+    if n_active > 0:
+        act_f64 = all_f64[mask]
+        mean_act = np.mean(act_f64, axis=0)
+        diff_act = act_f64 - mean_act
+        m2_act = np.sum(diff_act * diff_act, axis=0)
+    else:
+        mean_act = np.zeros(D, dtype=np.float64)
+        m2_act = np.zeros(D, dtype=np.float64)
+
+    return {
+        "n_active": n_active,
+        "mean_active": mean_act,
+        "m2_active": m2_act,
+        "n_all": int(T),
+        "mean_all": mean_all,
+        "m2_all": m2_all,
+    }
+
+
+def _merge_sufficient_stats(
+    items: Sequence[tuple[int, np.ndarray, np.ndarray]],
+) -> tuple[np.ndarray, int]:
+    """Merge (count, mean, M2) tuples via Chan's parallel variance formula in float64."""
+    n_tot = 0
+    mu_tot: np.ndarray | None = None
+    m2_tot: np.ndarray | None = None
+
+    for n_c, mu_c, m2_c in items:
+        if n_c <= 0:
+            continue
+        if mu_tot is None or m2_tot is None or n_tot == 0:
+            n_tot = int(n_c)
+            mu_tot = np.asarray(mu_c, dtype=np.float64).copy()
+            m2_tot = np.asarray(m2_c, dtype=np.float64).copy()
+        else:
+            n_new = n_tot + int(n_c)
+            delta = np.asarray(mu_c, dtype=np.float64) - mu_tot
+            mu_tot = mu_tot + delta * (float(n_c) / float(n_new))
+            m2_tot = m2_tot + np.asarray(m2_c, dtype=np.float64) + (delta * delta) * (
+                float(n_tot) * float(n_c) / float(n_new)
+            )
+            n_tot = n_new
+
+    if mu_tot is None or m2_tot is None or n_tot <= 0:
+        raise ValueError("Cannot pool empty sufficient statistics.")
+
+    sd_tot = np.sqrt(np.maximum(m2_tot / float(n_tot), 0.0))
+    return np.concatenate([mu_tot, sd_tot], axis=0).astype(np.float32), n_tot
+
+
+def pool_chunk_sufficient_stats(
+    chunk_stats: Sequence[dict[str, Any]],
+    min_active_frames: int = 250,
+) -> tuple[np.ndarray, int, int]:
+    """Combine per-chunk sufficient stats into an exact global (2*D,) [mean, std] vector.
+
+    When multiple chunks are present, short trailing fragments with fewer than
+    `min_active_frames` (~5 s at 50 Hz) are excluded (weight 0) so boundary-artifact
+    fragments cannot pull utterance predictions downward, provided at least one chunk
+    meets the threshold. Single-chunk utterances preserve exact `_pool_utterance_stats`
+    behavior (requiring >= 5 active frames, else falling back to all frames).
+
+    Returns:
+        (pooled_2d_float32, kept_chunks, total_frames_used)
+    """
+    if not chunk_stats:
+        raise ValueError("chunk_stats must be non-empty")
+
+    if len(chunk_stats) == 1:
+        s0 = chunk_stats[0]
+        if s0["n_active"] >= 5:
+            pooled, n_used = _merge_sufficient_stats([(s0["n_active"], s0["mean_active"], s0["m2_active"])])
+        else:
+            pooled, n_used = _merge_sufficient_stats([(s0["n_all"], s0["mean_all"], s0["m2_all"])])
+        return pooled, 1, n_used
+
+    kept = [s for s in chunk_stats if s["n_active"] >= min_active_frames]
+    if kept:
+        pooled, n_used = _merge_sufficient_stats(
+            [(s["n_active"], s["mean_active"], s["m2_active"]) for s in kept]
+        )
+        return pooled, len(kept), n_used
+
+    any_active = [s for s in chunk_stats if s["n_active"] > 0]
+    if any_active:
+        pooled, n_used = _merge_sufficient_stats(
+            [(s["n_active"], s["mean_active"], s["m2_active"]) for s in any_active]
+        )
+        return pooled, len(any_active), n_used
+
+    pooled, n_used = _merge_sufficient_stats(
+        [(s["n_all"], s["mean_all"], s["m2_all"]) for s in chunk_stats]
+    )
+    return pooled, len(chunk_stats), n_used
+
+
 def _pool_utterance_stats(frames: np.ndarray, prosody: dict[str, np.ndarray]) -> np.ndarray:
     """Compute active-speech mean + std pooling (2*D) ignoring silent padding frames."""
     T, _D = frames.shape
@@ -306,6 +429,24 @@ def _pool_utterance_stats(frames: np.ndarray, prosody: dict[str, np.ndarray]) ->
     return np.concatenate([mu, sd], axis=0).astype(np.float32)
 
 
+def _load_tier1_head_file(path: Path) -> dict[str, Any]:
+    """Load Tier 1 utterance head from `.npz` (safe, no pickle) or `.json` and compile it."""
+    if path.suffix.lower() == ".npz":
+        with np.load(path, allow_pickle=False) as data:
+            clamp = data["clamp_range"].tolist() if "clamp_range" in data else [0.0, 10.0]
+            num_folds = int(data["num_folds"])
+            folds: list[dict[str, Any]] = []
+            for idx in range(num_folds):
+                fold: dict[str, Any] = {}
+                for key in _TIER1_ARRAY_KEYS:
+                    k = f"fold{idx}_{key}"
+                    if k in data:
+                        fold[key] = data[k]
+                folds.append(fold)
+            return _compile_tier1_head({"clamp_range": clamp, "folds": folds})
+    return _compile_tier1_head(json.loads(path.read_text(encoding="utf-8")))
+
+
 class PronunciationAssessor:
     """Main public runtime API for OpenGOP ONNX INT8 pronunciation assessment."""
 
@@ -316,16 +457,29 @@ class PronunciationAssessor:
         mini_gopt_session: ort.InferenceSession | None = None,
         tier1_head: dict[str, Any] | None = None,
         g2p: EnglishG2P | None = None,
+        tier1_head_path: Path | str | None = None,
     ):
         self.encoder_sess = encoder_session
         self.config = model_config
         self.mini_gopt_sess = mini_gopt_session
-        self.tier1_head = tier1_head
+        self._tier1_head = _compile_tier1_head(tier1_head) if tier1_head is not None else None
+        self._tier1_head_path = Path(tier1_head_path) if tier1_head_path is not None else None
         self.g2p = g2p or EnglishG2P()
         self.frame_ms = float(model_config.get("frame_ms", HUBERT_FRAME_MS))
         self.model_name = str(model_config.get("model_name", "opengop-onnx"))
         self.encoder_input_name = self.encoder_sess.get_inputs()[0].name
         self.encoder_output_names = [o.name for o in self.encoder_sess.get_outputs()]
+
+    @property
+    def tier1_head(self) -> dict[str, Any] | None:
+        """Lazily load and compile Tier 1 utterance head on first unscripted/fallback use."""
+        if self._tier1_head is None and self._tier1_head_path is not None and self._tier1_head_path.exists():
+            self._tier1_head = _load_tier1_head_file(self._tier1_head_path)
+        return self._tier1_head
+
+    @tier1_head.setter
+    def tier1_head(self, value: dict[str, Any] | None) -> None:
+        self._tier1_head = _compile_tier1_head(value) if value is not None else None
 
     @classmethod
     def from_local(
@@ -364,16 +518,16 @@ class PronunciationAssessor:
         if gopt_path.exists():
             gopt_sess = ort.InferenceSession(str(gopt_path), sess_options=sess_opts, providers=prov)
 
-        tier1_head = None
-        t1_path = root / cfg.get("tier1_head_json", "tier1_utterance_head.json")
-        if t1_path.exists():
-            tier1_head = _compile_tier1_head(json.loads(t1_path.read_text(encoding="utf-8")))
+        # Defer parsing the 44 MB Tier-1 JSON until unscripted/fallback scoring is actually called
+        t1_npz = root / cfg.get("tier1_head_npz", "tier1_utterance_head.npz")
+        t1_json = root / cfg.get("tier1_head_json", "tier1_utterance_head.json")
+        t1_path: Path | None = t1_npz if t1_npz.exists() else (t1_json if t1_json.exists() else None)
 
         return cls(
             encoder_session=enc_sess,
             model_config=cfg,
             mini_gopt_session=gopt_sess,
-            tier1_head=tier1_head,
+            tier1_head_path=t1_path,
         )
 
     @classmethod
@@ -405,22 +559,26 @@ class PronunciationAssessor:
         self,
         audio: str | Path | bytes | tuple[np.ndarray, int],
         max_sec: float = 480.0,
+        min_active_frames: int = 250,
     ) -> AssessmentResult:
-        """Assess spontaneous / unscripted speech (e.g., IELTS Speaking mocks up to 480s)."""
+        """Assess spontaneous / unscripted speech (up to 480s) with exact active-frame pooling."""
         t0 = time.perf_counter()
         wav = load_audio_16k(audio, max_sec=max_sec, apply_rms_norm=True)
         duration_sec = len(wav) / 16_000.0
         chunks = chunk_audio(wav, chunk_sec=30.0, overlap_sec=0.0, max_chunks=16)
 
-        chunk_vecs = []
+        chunk_stats = []
         for c in chunks:
             _, frames = self._run_encoder(c)
             pros = extract_frame_prosody(c, n_frames=frames.shape[0])
-            chunk_vecs.append(_pool_utterance_stats(frames, pros))
-        pooled = np.mean(np.stack(chunk_vecs, axis=0), axis=0)
+            chunk_stats.append(extract_active_chunk_stats(frames, pros))
+        pooled, kept_chunks, total_active_frames = pool_chunk_sufficient_stats(
+            chunk_stats, min_active_frames=min_active_frames
+        )
 
-        if self.tier1_head is not None:
-            raw = predict_tier1_numpy_head(self.tier1_head, pooled)
+        head = self.tier1_head
+        if head is not None:
+            raw = predict_tier1_numpy_head(head, pooled)
             utt = UtteranceScores(
                 accuracy=round(float(raw[0]), 2),
                 fluency=round(float(raw[1]), 2),
@@ -441,7 +599,12 @@ class PronunciationAssessor:
             utterance=utt,
             words=[],
             tips=[],
-            meta={"num_chunks": len(chunks)},
+            meta={
+                "num_chunks": len(chunks),
+                "kept_chunks": kept_chunks,
+                "active_frames": total_active_frames,
+                "pooling": "active_frame_sufficient_stats_f64",
+            },
         )
 
     def assess(

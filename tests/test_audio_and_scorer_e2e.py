@@ -163,9 +163,11 @@ def test_onnx_assessor_e2e_all_three_modes(tmp_path: Path):
     t = np.linspace(0, 1.5, int(1.5 * TARGET_SR), endpoint=False, dtype=np.float32)
     wav = (0.15 * np.sin(2 * np.pi * 180.0 * t)).astype(np.float32)
 
-    # 1. Full Scripted Mode
+    # 1. Full Scripted Mode (must NOT eagerly load Tier-1 JSON!)
     assessor = PronunciationAssessor.from_local(model_dir)
+    assert assessor._tier1_head is None
     res_full = assessor.assess((wav, TARGET_SR), text="world")
+    assert assessor._tier1_head is None
     assert res_full.mode == "scripted_full"
     assert len(res_full.words) == 1
     assert res_full.words[0].text == "world"
@@ -175,11 +177,13 @@ def test_onnx_assessor_e2e_all_three_modes(tmp_path: Path):
     payload = json.dumps(res_full.to_dict())
     assert "world" in payload
 
-    # 2. Unscripted / Spontaneous Mode (text=None)
+    # 2. Unscripted / Spontaneous Mode (text=None) lazily loads Tier-1 head
     res_un = assessor.assess((wav, TARGET_SR), text=None)
+    assert assessor._tier1_head is not None
     assert res_un.mode == "unscripted"
     assert res_un.words == []
     assert abs(res_un.utterance.accuracy - 7.5) < 0.05
+    assert res_un.meta["pooling"] == "active_frame_sufficient_stats_f64"
 
     # 3. Stage-1 Zero-Shot Mode (no Mini-GOPT, no Tier 1)
     (model_dir / "mini_gopt_scorer.onnx").unlink()
@@ -189,3 +193,70 @@ def test_onnx_assessor_e2e_all_three_modes(tmp_path: Path):
     assert res_s1.mode == "scripted_zeroshot"
     assert len(res_s1.words) == 1
     assert 0.0 <= res_s1.utterance.total <= 10.0
+
+
+def test_compile_tier1_head_bit_exact():
+    """Compiled Tier-1 head must be bit-exact (0.0 diff) vs uncompiled dict."""
+    from opengop.scorer import _compile_tier1_head, predict_tier1_numpy_head
+
+    rng = np.random.default_rng(123)
+    d_in, h_dim = 64, 32
+    raw_cfg = {
+        "clamp_range": [0.0, 10.0],
+        "folds": [
+            {
+                "mean": rng.normal(0.0, 1.0, size=(d_in,)).astype(np.float32).tolist(),
+                "std": rng.uniform(0.05, 2.0, size=(d_in,)).astype(np.float32).tolist(),
+                "fc1_weight": rng.normal(0.0, 0.2, size=(h_dim, d_in)).astype(np.float32).tolist(),
+                "fc1_bias": rng.normal(0.0, 0.1, size=(h_dim,)).astype(np.float32).tolist(),
+                "ln1_weight": rng.uniform(0.5, 1.5, size=(h_dim,)).astype(np.float32).tolist(),
+                "ln1_bias": rng.normal(0.0, 0.1, size=(h_dim,)).astype(np.float32).tolist(),
+                "fc2_weight": rng.normal(0.0, 0.2, size=(5, h_dim)).astype(np.float32).tolist(),
+                "fc2_bias": rng.uniform(4.0, 8.0, size=(5,)).astype(np.float32).tolist(),
+            }
+            for _ in range(5)
+        ],
+    }
+    compiled = _compile_tier1_head(raw_cfg)
+    for _ in range(30):
+        x = rng.normal(0.0, 2.0, size=(d_in,)).astype(np.float32)
+        y_raw = predict_tier1_numpy_head(raw_cfg, x)
+        y_cmp = predict_tier1_numpy_head(compiled, x)
+        assert float(np.max(np.abs(y_raw - y_cmp))) == 0.0
+
+
+def test_active_frame_sufficient_stats_exact_chunk_invariance():
+    """Chan's active-frame pooling across uneven chunks equals global pooling & drops <250f tail."""
+    from opengop.scorer import (
+        _pool_utterance_stats,
+        extract_active_chunk_stats,
+        pool_chunk_sufficient_stats,
+    )
+
+    rng = np.random.default_rng(42)
+    D = 16
+    # Chunk A (400 active frames around mean +2.0), Chunk B (600 active frames around mean -1.5),
+    # Chunk C (80 active frames extreme outlier tail -> must be excluded when min_active_frames=250)
+    f_a = rng.normal(2.0, 0.7, size=(500, D)).astype(np.float32)
+    e_a = np.concatenate([np.full(400, -20.0, dtype=np.float32), np.full(100, -55.0, dtype=np.float32)])
+
+    f_b = rng.normal(-1.5, 1.2, size=(700, D)).astype(np.float32)
+    e_b = np.concatenate([np.full(100, -55.0, dtype=np.float32), np.full(600, -18.0, dtype=np.float32)])
+
+    f_tail = rng.normal(50.0, 5.0, size=(100, D)).astype(np.float32)
+    e_tail = np.concatenate([np.full(80, -20.0, dtype=np.float32), np.full(20, -55.0, dtype=np.float32)])
+
+    global_frames = np.concatenate([f_a, f_b], axis=0)
+    global_pros = {"energy_db": np.concatenate([e_a, e_b], axis=0)}
+    expected = _pool_utterance_stats(global_frames, global_pros)
+
+    stats = [
+        extract_active_chunk_stats(f_a, {"energy_db": e_a}),
+        extract_active_chunk_stats(f_b, {"energy_db": e_b}),
+        extract_active_chunk_stats(f_tail, {"energy_db": e_tail}),
+    ]
+    pooled, kept, n_used = pool_chunk_sufficient_stats(stats, min_active_frames=250)
+    assert kept == 2
+    assert n_used == 1000
+    assert np.allclose(pooled, expected, atol=1e-5), f"max diff: {np.max(np.abs(pooled - expected))}"
+

@@ -166,3 +166,41 @@ def test_aligner_latency_fast_for_5s_sentence():
     align_and_compute_gop(logits, utt, resolve_variants=False)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert elapsed_ms < 40.0, f"Alignment + GOP-AF took too long: {elapsed_ms:.1f} ms"
+
+
+def test_infeasible_t_less_than_k_plus_repeats_no_sentinel():
+    """When T < K + #adjacent_repeats, GOP-AF must return clean zeros (never -1e30 sentinel)."""
+    from opengop.aligner import NEG_INF, ctc_viterbi_align, min_ctc_frames
+
+    rng = np.random.default_rng(7)
+    # 1) T < K
+    lp_short = log_softmax(rng.normal(size=(3, VOCAB_SIZE)), axis=-1)
+    ids_5 = [phone_to_id(p) for p in ["W", "ER", "L", "D", "Z"]]
+    assert min_ctc_frames(ids_5) == 5
+    full_ll, gop_af = compute_batched_gop_af(lp_short, ids_5)
+    assert full_ll == NEG_INF
+    assert np.all(np.isfinite(gop_af)) and np.all(gop_af == 0.0)
+    spans, vscore = ctc_viterbi_align(lp_short, ids_5)
+    assert vscore == NEG_INF and len(spans) == 5
+    assert all(0 <= s < e <= 3 for s, e in spans)
+
+    # 2) K <= T < K + r (adjacent repeated phones need separating blanks)
+    ids_rep = [phone_to_id(p) for p in ["T", "T", "S", "S"]]  # K=4, r=2 -> min T = 6
+    assert min_ctc_frames(ids_rep) == 6
+    lp_5 = log_softmax(rng.normal(size=(5, VOCAB_SIZE)), axis=-1)
+    full_ll2, gop_af2 = compute_batched_gop_af(lp_5, ids_rep)
+    assert full_ll2 == NEG_INF
+    assert np.all(np.isfinite(gop_af2)) and np.all(gop_af2 == 0.0)
+    spans2, vscore2 = ctc_viterbi_align(lp_5, ids_rep)
+    assert vscore2 == NEG_INF and len(spans2) == 4
+    assert all(0 <= s < e <= 5 for s, e in spans2)
+
+    # 3) Exact boundary T == K + r is feasible and matches scalar forward
+    lp_6 = log_softmax(rng.normal(size=(6, VOCAB_SIZE)), axis=-1)
+    full_ll3, gop_af3 = compute_batched_gop_af(lp_6, ids_rep)
+    assert full_ll3 > NEG_INF * 0.5
+    assert np.isclose(full_ll3, ctc_forward_loglik(lp_6, ids_rep), atol=1e-10)
+    for k in range(len(ids_rep)):
+        abl = ids_rep[:k] + ids_rep[k + 1 :]
+        assert np.isclose(gop_af3[k], full_ll3 - ctc_forward_loglik(lp_6, abl), atol=1e-5)
+

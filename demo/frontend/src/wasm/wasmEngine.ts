@@ -14,21 +14,41 @@ import type {
   PronunciationStatus,
   WordResult,
 } from "../types";
-import { arpaToIpa, normalizePhone, phoneToId, stripStress } from "../lib/localG2P";
+import { arpaToIpa } from "../lib/localG2P";
 import { generateLocalPhonemeTip, generateLocalStressTip } from "../lib/localCoach";
+import { VOCAB_SIZE, logSoftmax2D } from "./ctcAligner";
 import {
-  ARPABET_39,
-  BLANK_ID,
-  FIRST_PHONE_ID,
-  SIL_ID,
-  VOCAB_SIZE,
-  computeExactGopAfOTL,
-  ctcViterbiAlignTS,
-  logSoftmax2D,
-} from "./ctcAligner";
+  DEFAULT_FRAME_MS,
+  PHONE_FEATURE_DIM,
+  TARGET_SR,
+  alignAndBuildFeaturesTS,
+  evaluateWordStressOk,
+  extractFrameProsodyTS,
+  normalizeRmsTS,
+  standardizeForSslTS,
+} from "./prosody";
 
-const CACHE_NAME = "opengop-wasm-models-v1";
-const PHONE_FEATURE_DIM = 52;
+const CACHE_NAME = "opengop-wasm-models-v2";
+export const MAX_SCRIPTED_SEC = 45;
+const MAX_SCRIPTED_SAMPLES = MAX_SCRIPTED_SEC * TARGET_SR;
+
+interface WasmModelConfig {
+  schema_version?: string;
+  model_name?: string;
+  frame_ms?: number;
+  encoder_onnx?: string;
+  mini_gopt_onnx?: string;
+  artifact_sizes_mb?: Record<string, number>;
+}
+
+function fnv1aHex(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
 
 function scoreToStatus(score100: number): PronunciationStatus {
   if (score100 >= 80) return "good";
@@ -36,37 +56,28 @@ function scoreToStatus(score100: number): PronunciationStatus {
   return "poor";
 }
 
-function normalizeRmsAndStandardize(pcm: Float32Array): Float32Array {
-  const n = pcm.length;
-  if (n === 0) return pcm;
-  let sq = 0;
-  let peak = 0;
-  for (let i = 0; i < n; i++) {
-    const v = pcm[i];
-    sq += v * v;
-    const a = Math.abs(v);
-    if (a > peak) peak = a;
+function makeVersionedCacheKey(url: string, revision: string): string {
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}opengop_rev=${encodeURIComponent(revision)}`;
+}
+
+async function fetchModelConfig(
+  cleanBase: string,
+): Promise<{ config: WasmModelConfig; revision: string }> {
+  const url = `${cleanBase}/model_config.json`;
+  try {
+    const resp = await fetch(url, { cache: "no-cache" });
+    if (resp.ok) {
+      const rawText = await resp.text();
+      const parsed = JSON.parse(rawText) as WasmModelConfig;
+      const schema = parsed.schema_version ?? "v1";
+      const rev = `${schema}-${fnv1aHex(rawText)}`;
+      return { config: parsed, revision: rev };
+    }
+  } catch {
+    // Gracefully fall back to defaults if model_config.json is unreachable
   }
-  const rms = Math.sqrt(sq / n);
-  const rmsNorm = new Float32Array(n);
-  if (rms >= 1e-4) {
-    const gain = Math.min(0.1 / rms, Math.pow(10, 24 / 20), 0.99 / Math.max(peak, 1e-7));
-    for (let i = 0; i < n; i++) rmsNorm[i] = Math.max(-0.99, Math.min(0.99, pcm[i] * gain));
-  } else {
-    rmsNorm.set(pcm);
-  }
-  let sum = 0;
-  for (let i = 0; i < n; i++) sum += rmsNorm[i];
-  const mean = sum / n;
-  let vsum = 0;
-  for (let i = 0; i < n; i++) {
-    const d = rmsNorm[i] - mean;
-    vsum += d * d;
-  }
-  const std = Math.sqrt(vsum / n + 1e-7);
-  const out = new Float32Array(n);
-  for (let i = 0; i < n; i++) out[i] = (rmsNorm[i] - mean) / std;
-  return out;
+  return { config: {}, revision: "v2-default" };
 }
 
 async function fetchWithProgress(
@@ -83,8 +94,9 @@ async function fetchWithProgress(
     return await resp.arrayBuffer();
   }
 
+  // Single pre-allocated buffer avoids holding both raw chunk list + merged copy in RAM
+  let buffer = new Uint8Array(totalBytes);
   const reader = resp.body.getReader();
-  const chunks: Uint8Array[] = [];
   let received = 0;
   let lastReportedMb = -1;
   const totalMb = (totalBytes / (1024 * 1024)).toFixed(1);
@@ -92,9 +104,15 @@ async function fetchWithProgress(
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    if (value) {
-      chunks.push(value);
-      received += value.byteLength;
+    if (value && value.byteLength > 0) {
+      const needed = received + value.byteLength;
+      if (needed > buffer.byteLength) {
+        const grown = new Uint8Array(Math.max(needed, buffer.byteLength * 2));
+        grown.set(buffer.subarray(0, received), 0);
+        buffer = grown;
+      }
+      buffer.set(value, received);
+      received = needed;
       const curMb = Math.floor(received / (2 * 1024 * 1024));
       if (curMb !== lastReportedMb) {
         lastReportedMb = curMb;
@@ -104,26 +122,22 @@ async function fetchWithProgress(
     }
   }
 
-  const merged = new Uint8Array(received);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return merged.buffer;
+  return received === buffer.byteLength ? buffer.buffer : buffer.slice(0, received).buffer;
 }
 
 async function fetchCachedArrayBuffer(
   url: string,
+  revision: string,
   onProgress?: (msg: string) => void,
 ): Promise<ArrayBuffer> {
   const fileLabel = url.split("/").pop() ?? "model.onnx";
+  const cacheKey = makeVersionedCacheKey(url, revision);
 
   let cache: Cache | null = null;
   if (typeof caches !== "undefined") {
     try {
       cache = await caches.open(CACHE_NAME);
-      const hit = await cache.match(url);
+      const hit = await cache.match(cacheKey);
       if (hit) {
         onProgress?.(`Loaded cached ${fileLabel}`);
         return await hit.arrayBuffer();
@@ -138,8 +152,15 @@ async function fetchCachedArrayBuffer(
 
   if (cache) {
     try {
+      // Evict older revisions of the same artifact URL before storing the new revision
+      const existingKeys = await cache.keys();
+      for (const req of existingKeys) {
+        if (req.url.startsWith(`${url}?opengop_rev=`) || req.url === url) {
+          await cache.delete(req);
+        }
+      }
       await cache.put(
-        url,
+        cacheKey,
         new Response(buf, {
           headers: { "Content-Type": "application/octet-stream" },
         }),
@@ -152,33 +173,109 @@ async function fetchCachedArrayBuffer(
   return buf;
 }
 
+async function safeReleaseSession(sess: ort.InferenceSession | null): Promise<void> {
+  if (!sess) return;
+  try {
+    await sess.release();
+  } catch {
+    // Ignore already-released session errors
+  }
+}
+
 export class BrowserWasmAssessor {
   private encSess: ort.InferenceSession | null = null;
   private goptSess: ort.InferenceSession | null = null;
   private loadedBaseUrl: string | null = null;
+  private frameMs: number = DEFAULT_FRAME_MS;
+  private modelName: string = "opengop-distilhubert-int8 (WASM)";
+  private loadPromise: Promise<void> | null = null;
+  private loadingBaseUrl: string | null = null;
 
   async ensureLoaded(baseUrl: string, onProgress?: (msg: string) => void): Promise<void> {
     const cleanBase = baseUrl.replace(/\/+$/, "");
     if (this.encSess && this.loadedBaseUrl === cleanBase) return;
 
-    const canThread = typeof SharedArrayBuffer !== "undefined" && Boolean(self.crossOriginIsolated);
-    ort.env.wasm.wasmPaths = new URL("./ort/", window.location.href).href;
-    ort.env.wasm.numThreads = canThread ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
-    ort.env.wasm.simd = true;
-
-    const encBuf = await fetchCachedArrayBuffer(`${cleanBase}/encoder_ctc_superb_int8.onnx`, onProgress);
-    onProgress?.("Compiling ONNX INT8 WebAssembly session...");
-    this.encSess = await ort.InferenceSession.create(encBuf, { executionProviders: ["wasm"] });
-
-    try {
-      const goptBuf = await fetchCachedArrayBuffer(`${cleanBase}/mini_gopt_scorer.onnx`, onProgress);
-      this.goptSess = await ort.InferenceSession.create(goptBuf, { executionProviders: ["wasm"] });
-    } catch {
-      this.goptSess = null;
+    // Coalesce concurrent callers targeting the same model baseUrl
+    if (this.loadPromise && this.loadingBaseUrl === cleanBase) {
+      return this.loadPromise;
     }
 
-    this.loadedBaseUrl = cleanBase;
-    onProgress?.("Local WASM engine ready");
+    // If an in-flight load for a different baseUrl exists, wait for it to settle before switching
+    if (this.loadPromise) {
+      try {
+        await this.loadPromise;
+      } catch {
+        // Proceed with loading the newly requested baseUrl
+      }
+      if (this.encSess && this.loadedBaseUrl === cleanBase) return;
+    }
+
+    const doLoad = async (): Promise<void> => {
+      // Release previous sessions before replacing baseUrl so WASM memory is freed
+      if (this.encSess || this.goptSess) {
+        const oldEnc = this.encSess;
+        const oldGopt = this.goptSess;
+        this.encSess = null;
+        this.goptSess = null;
+        this.loadedBaseUrl = null;
+        await safeReleaseSession(oldEnc);
+        await safeReleaseSession(oldGopt);
+      }
+
+      const canThread = typeof SharedArrayBuffer !== "undefined" && Boolean(self.crossOriginIsolated);
+      ort.env.wasm.wasmPaths = new URL("./ort/", window.location.href).href;
+      ort.env.wasm.numThreads = canThread ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
+
+      const { config, revision } = await fetchModelConfig(cleanBase);
+      this.frameMs =
+        typeof config.frame_ms === "number" && Number.isFinite(config.frame_ms) && config.frame_ms > 0
+          ? config.frame_ms
+          : DEFAULT_FRAME_MS;
+      this.modelName =
+        typeof config.model_name === "string" && config.model_name.trim()
+          ? `${config.model_name.trim()} (WASM)`
+          : "opengop-distilhubert-int8 (WASM)";
+
+      const encFile = config.encoder_onnx || "encoder_ctc_superb_int8.onnx";
+      const goptFile = config.mini_gopt_onnx || "mini_gopt_scorer.onnx";
+
+      const encBuf = await fetchCachedArrayBuffer(`${cleanBase}/${encFile}`, revision, onProgress);
+      onProgress?.("Compiling ONNX INT8 WebAssembly session...");
+      const nextEnc = await ort.InferenceSession.create(encBuf, { executionProviders: ["wasm"] });
+
+      let nextGopt: ort.InferenceSession | null = null;
+      try {
+        const goptBuf = await fetchCachedArrayBuffer(`${cleanBase}/${goptFile}`, revision, onProgress);
+        nextGopt = await ort.InferenceSession.create(goptBuf, { executionProviders: ["wasm"] });
+      } catch {
+        nextGopt = null;
+      }
+
+      this.encSess = nextEnc;
+      this.goptSess = nextGopt;
+      this.loadedBaseUrl = cleanBase;
+      onProgress?.("Local WASM engine ready");
+    };
+
+    this.loadingBaseUrl = cleanBase;
+    this.loadPromise = doLoad().finally(() => {
+      if (this.loadingBaseUrl === cleanBase) {
+        this.loadPromise = null;
+        this.loadingBaseUrl = null;
+      }
+    });
+
+    return this.loadPromise;
+  }
+
+  async dispose(): Promise<void> {
+    const oldEnc = this.encSess;
+    const oldGopt = this.goptSess;
+    this.encSess = null;
+    this.goptSess = null;
+    this.loadedBaseUrl = null;
+    await safeReleaseSession(oldEnc);
+    await safeReleaseSession(oldGopt);
   }
 
   async assessLocal(
@@ -189,42 +286,38 @@ export class BrowserWasmAssessor {
     if (!this.encSess) throw new Error("WASM engine not initialized");
     const t0 = performance.now();
 
-    const targetIds: number[] = [];
-    const resolvedWords = wordsPreview.map((w) => {
-      const ids =
-        w.phone_ids && w.phone_ids.length === w.phones.length
-          ? w.phone_ids
-          : w.phones.map((p) => phoneToId(p));
-      const basePhones =
-        w.base_phones && w.base_phones.length === w.phones.length
-          ? w.base_phones
-          : w.phones.map((p) => normalizePhone(p));
-      const stressPattern =
-        w.stress_pattern && w.stress_pattern.length === w.phones.length
-          ? w.stress_pattern
-          : w.phones.map((p) => stripStress(p).stress);
-      targetIds.push(...ids);
-      return { ...w, phone_ids: ids, base_phones: basePhones, stress_pattern: stressPattern };
-    });
+    let audioPcm = pcm16k;
+    let truncatedToSec: number | null = null;
+    if (pcm16k.length > MAX_SCRIPTED_SAMPLES) {
+      audioPcm = pcm16k.subarray(0, MAX_SCRIPTED_SAMPLES);
+      truncatedToSec = MAX_SCRIPTED_SEC;
+    }
 
-    const K = targetIds.length;
-    if (K === 0) {
+    const durationSec = Math.round((audioPcm.length / TARGET_SR) * 100) / 100;
+    const hasAnyPhones = wordsPreview.some((w) => w.phones.length > 0);
+    if (!hasAnyPhones) {
       return {
         text,
         mode: "browser_wasm_local",
-        model_name: "opengop-distilhubert-int8 (WASM)",
-        duration_sec: Math.round((pcm16k.length / 16000) * 100) / 100,
+        model_name: this.modelName,
+        duration_sec: durationSec,
         latency_ms: Math.round((performance.now() - t0) * 10) / 10,
         utterance: { accuracy: 0, fluency: 0, prosody: 0, total: 0, completeness: 0 },
         words: [],
         tips: [],
-        meta: { execution: "100% browser WASM (zero server audio)" },
+        meta: {
+          execution: "100% browser WASM (zero server audio)",
+          ...(truncatedToSec !== null ? { truncated_to_sec: truncatedToSec } : {}),
+        },
       };
     }
 
-    const inp = normalizeRmsAndStandardize(pcm16k);
+    // Match Python pipeline exactly: RMS-normalized audio for prosody, standardized for SSL encoder
+    const rmsWav = normalizeRmsTS(audioPcm);
+    const sslWav = standardizeForSslTS(rmsWav);
+
     const encOut = await this.encSess.run({
-      input_values: new ort.Tensor("float32", inp, [1, inp.length]),
+      input_values: new ort.Tensor("float32", sslWav, [1, sslWav.length]),
     });
 
     const ctcTensor = encOut["ctc_logits"];
@@ -234,121 +327,19 @@ export class BrowserWasmAssessor {
     const ctcData = ctcTensor.data as Float32Array;
     const embData = embTensor.data as Float32Array;
 
+    const prosody = extractFrameProsodyTS(rmsWav, T, TARGET_SR, this.frameMs);
     const lp = logSoftmax2D(ctcData, T, VOCAB_SIZE);
-    const spans = ctcViterbiAlignTS(lp, T, VOCAB_SIZE, targetIds);
-    const { gopAf } = computeExactGopAfOTL(lp, T, VOCAB_SIZE, targetIds);
 
-    const pf = new Float32Array(K * PHONE_FEATURE_DIM);
-    const pe = new Float32Array(K * D);
-    const pid = new BigInt64Array(K);
-    const alignedMeta: Array<{
-      lpr: number;
-      gopAf: number;
-      isDeleted: boolean;
-      competingPhone: string;
-      startMs: number;
-      endMs: number;
-      zsScore: number;
-    }> = [];
+    const {
+      resolvedWords,
+      phoneFeatures: pf,
+      phoneEmbeddings: pe,
+      phoneIds: pid,
+      wordStressMargin,
+      alignedMeta,
+    } = alignAndBuildFeaturesTS(lp, embData, T, D, wordsPreview, prosody, this.frameMs, true);
 
-    let cursor = 0;
-    for (const w of resolvedWords) {
-      const nW = w.phones.length;
-      for (let li = 0; li < nW; li++) {
-        const k = cursor++;
-        const [sf, ef] = spans[k];
-        const ctxS = ef - sf <= 1 ? Math.max(0, sf - 1) : sf;
-        const ctxE = ef - sf <= 1 ? Math.min(T, ef + 1) : ef;
-        const phoneId = targetIds[k];
-        const p39 = Math.max(0, phoneId - FIRST_PHONE_ID);
-        pid[k] = BigInt(phoneId);
-
-        // Pool superb_frames over [sf, ef)
-        const sClamped = Math.max(0, Math.min(T - 1, sf));
-        const eClamped = Math.max(sClamped + 1, Math.min(T, ef));
-        const invSpan = 1 / (eClamped - sClamped);
-        for (let t = sClamped; t < eClamped; t++) {
-          const srcOff = t * D;
-          const dstOff = k * D;
-          for (let d = 0; d < D; d++) pe[dstOff + d] += embData[srcOff + d] * invSpan;
-        }
-
-        // Weighted non-blank phone posterior over [ctxS, ctxE)
-        const meanPr = new Float64Array(39);
-        let wSum = 0;
-        let maxCanonLp = -1e30;
-        let blankCnt = 0;
-        for (let t = ctxS; t < ctxE; t++) {
-          const row = t * VOCAB_SIZE;
-          const pBlk = Math.exp(lp[row + BLANK_ID]);
-          const pSil = Math.exp(lp[row + SIL_ID]);
-          const wt = Math.max(1e-4, Math.min(1, 1 - pBlk - pSil));
-          wSum += wt;
-          for (let q = 0; q < 39; q++) meanPr[q] += Math.exp(lp[row + FIRST_PHONE_ID + q]) * wt;
-        }
-        for (let t = sf; t < ef; t++) {
-          const row = t * VOCAB_SIZE;
-          if (lp[row + phoneId] > maxCanonLp) maxCanonLp = lp[row + phoneId];
-          if (Math.exp(lp[row + BLANK_ID]) > 0.7) blankCnt++;
-        }
-
-        let maxPhoneLp = -1e30;
-        let bestCompIdx = 0;
-        let bestCompLp = -1e30;
-        const pfOff = k * PHONE_FEATURE_DIM;
-        for (let q = 0; q < 39; q++) {
-          const lpQ = Math.log(Math.max(1e-9, meanPr[q] / Math.max(wSum, 1e-9)));
-          pf[pfOff + q] = lpQ;
-          if (lpQ > maxPhoneLp) maxPhoneLp = lpQ;
-          if (q !== p39 && lpQ > bestCompLp) {
-            bestCompLp = lpQ;
-            bestCompIdx = q;
-          }
-        }
-        const lpr = pf[pfOff + p39] - maxPhoneLp;
-        const lpm = pf[pfOff + p39] - bestCompLp;
-        const canonProb = Math.exp(maxCanonLp);
-        const blankRatio = ef > sf ? blankCnt / (ef - sf) : 1;
-        const durMs = Math.max(0, (ef - sf) * 20);
-        const gAf = gopAf[k];
-        const isDeleted = (gAf <= 0.15 && canonProb < 0.25) || (gAf < -0.5 && canonProb < 0.45);
-
-        const posIdx = nW === 1 ? 3 : li === 0 ? 0 : li === nW - 1 ? 2 : 1;
-        pf[pfOff + 39] = Math.max(-15, Math.min(0, lpr));
-        pf[pfOff + 40] = Math.max(-15, Math.min(15, lpm));
-        pf[pfOff + 41] = Math.max(-15, Math.min(15, gAf));
-        pf[pfOff + 42] = canonProb;
-        pf[pfOff + 43] = blankRatio;
-        pf[pfOff + 44] = Math.log1p(durMs / 100);
-        pf[pfOff + 45 + posIdx] = 1.0;
-        const st = w.stress_pattern[li] ?? -1;
-        pf[pfOff + 51] = st === 1 ? 1.0 : st === 2 ? 0.5 : 0.0;
-
-        const zs = isDeleted
-          ? Math.max(0, Math.min(0.45, 0.35 * Math.exp(Math.min(gAf, 0))))
-          : Math.max(
-              0,
-              Math.min(
-                2,
-                2 *
-                  (0.4 * Math.exp(0.45 * Math.min(lpr, 0)) +
-                    0.3 / (1 + Math.exp(-0.9 * (lpm + 0.5))) +
-                    0.3 / (1 + Math.exp(-0.65 * (gAf - 0.5)))),
-              ),
-            );
-
-        alignedMeta.push({
-          lpr,
-          gopAf: gAf,
-          isDeleted,
-          competingPhone: isDeleted ? "<del>" : ARPABET_39[bestCompIdx],
-          startMs: sf * 20,
-          endMs: ef * 20,
-          zsScore: zs,
-        });
-      }
-    }
-
+    const K = alignedMeta.length;
     let phoneScores = Float32Array.from(alignedMeta.map((m) => m.zsScore));
     let stressProbs: Float32Array | null = null;
     const completenessFallback =
@@ -388,7 +379,8 @@ export class BrowserWasmAssessor {
     const allTips: CoachingTip[] = [];
     let c2 = 0;
 
-    for (const w of resolvedWords) {
+    for (let wi = 0; wi < resolvedWords.length; wi++) {
+      const w = resolvedWords[wi];
       const phList: PhonemeResult[] = [];
       const wTips: CoachingTip[] = [];
       let sumP = 0;
@@ -433,11 +425,12 @@ export class BrowserWasmAssessor {
       const wScore10 = Math.max(0, Math.min(10, (0.75 * (sumP / Math.max(1, nW)) + 0.25 * minP) * 5));
       const wScore100 = Math.round(wScore10 * 100) / 10;
 
-      let stressOk = true;
-      if (w.num_syllables >= 2 && stressProbs && nW > 0) {
-        const meanStressProb = stressProbSum / nW;
-        stressOk = meanStressProb >= 0.45;
-      }
+      const meanStressProb = stressProbs && nW > 0 ? stressProbSum / nW : null;
+      const stressOk = evaluateWordStressOk(
+        w.num_syllables,
+        wordStressMargin[wi] ?? 1.0,
+        meanStressProb,
+      );
       if (!stressOk) {
         wTips.push(generateLocalStressTip(w.text, w.ipa));
       }
@@ -462,8 +455,8 @@ export class BrowserWasmAssessor {
     return {
       text,
       mode: "browser_wasm_local",
-      model_name: "opengop-distilhubert-int8 (WASM)",
-      duration_sec: Math.round((pcm16k.length / 16000) * 100) / 100,
+      model_name: this.modelName,
+      duration_sec: durationSec,
       latency_ms: Math.round((performance.now() - t0) * 10) / 10,
       utterance: {
         accuracy: Math.round(Math.max(0, Math.min(10, uttArr[0])) * 100) / 100,
@@ -477,6 +470,8 @@ export class BrowserWasmAssessor {
       meta: {
         execution: "100% browser WASM (zero server audio)",
         threaded_simd: Boolean(self.crossOriginIsolated),
+        frame_ms: this.frameMs,
+        ...(truncatedToSec !== null ? { truncated_to_sec: truncatedToSec } : {}),
       },
     };
   }

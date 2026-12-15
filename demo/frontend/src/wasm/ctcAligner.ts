@@ -1,13 +1,13 @@
 /**
- * Exact O(T * L) Prefix-Suffix Segmentation-Free CTC GOP-AF & Viterbi Forced Aligner in TypeScript.
- * Direct bit-accurate port of `src/opengop/aligner.py` for 100% client-side Browser WASM scoring.
+ * Exact O(T*L) TypeScript port of src/opengop/aligner.py for 100% client-side Browser WASM scoring.
+ * Implements prefix-suffix CTC GOP-AF, CTC forward log-likelihood, and Viterbi forced alignment.
  */
 
 export const BLANK_ID = 0;
 export const SIL_ID = 1;
 export const FIRST_PHONE_ID = 3;
 export const VOCAB_SIZE = 42;
-const NEG_INF = -1e30;
+export const NEG_INF = -1e30;
 
 export const ARPABET_39 = [
   "AA", "AE", "AH", "AO", "AW", "AY", "B", "CH", "D", "DH",
@@ -46,20 +46,87 @@ export function logSoftmax2D(logits: Float32Array, T: number, V: number): Float6
   return out;
 }
 
+/**
+ * Minimum number of acoustic frames T >= K + r required for a valid CTC path,
+ * where r is the number of adjacent repeated labels requiring a separating blank.
+ */
+export function minCtcFrames(targetIds: readonly number[]): number {
+  const K = targetIds.length;
+  if (K === 0) return 0;
+  let repeats = 0;
+  for (let i = 0; i < K - 1; i++) {
+    if (targetIds[i] === targetIds[i + 1]) repeats++;
+  }
+  return K + repeats;
+}
+
+/** Exact CTC forward log-likelihood log P_CTC(targetIds | X) in pure TypeScript. */
+export function ctcForwardLogLikTS(
+  lp: Float64Array,
+  T: number,
+  V: number,
+  targetIds: readonly number[],
+  blankId: number = BLANK_ID,
+): number {
+  const K = targetIds.length;
+  if (T === 0) return NEG_INF;
+  if (K === 0) {
+    let blankSum = 0;
+    for (let t = 0; t < T; t++) blankSum += lp[t * V + blankId];
+    return blankSum;
+  }
+  if (minCtcFrames(targetIds) > T) return NEG_INF;
+
+  const L = 2 * K + 1;
+  const S = new Int32Array(L);
+  S.fill(blankId);
+  for (let k = 0; k < K; k++) S[2 * k + 1] = targetIds[k];
+
+  const canSkip = new Uint8Array(L);
+  for (let s = 3; s < L; s += 2) {
+    if (S[s] !== S[s - 2]) canSkip[s] = 1;
+  }
+
+  let prev = new Float64Array(L);
+  let curr = new Float64Array(L);
+  prev.fill(NEG_INF);
+  prev[0] = lp[S[0]];
+  if (L > 1) prev[1] = lp[S[1]];
+
+  for (let t = 1; t < T; t++) {
+    const lpRow = t * V;
+    for (let s = 0; s < L; s++) {
+      let val = prev[s];
+      if (s > 0) val = logaddexp(val, prev[s - 1]);
+      if (canSkip[s]) val = logaddexp(val, prev[s - 2]);
+      curr[s] = val + lp[lpRow + S[s]];
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+
+  if (L === 1) return prev[0];
+  return logaddexp(prev[L - 1], prev[L - 2]);
+}
+
 /** Exact O(T * L) Forward-Backward Prefix-Suffix GOP-AF_del (Proposition 1). */
 export function computeExactGopAfOTL(
   lp: Float64Array,
   T: number,
   V: number,
-  targetIds: number[],
+  targetIds: readonly number[],
+  blankId: number = BLANK_ID,
 ): { fullLL: number; gopAf: Float32Array } {
   const K = targetIds.length;
   const gopAf = new Float32Array(K);
-  if (K === 0 || T === 0) return { fullLL: NEG_INF, gopAf };
+  if (K === 0 || T === 0 || minCtcFrames(targetIds) > T) {
+    return { fullLL: NEG_INF, gopAf };
+  }
 
   const L = 2 * K + 1;
   const S = new Int32Array(L);
-  S.fill(BLANK_ID);
+  S.fill(blankId);
   for (let k = 0; k < K; k++) S[2 * k + 1] = targetIds[k];
 
   const canSkipIn = new Uint8Array(L);
@@ -88,11 +155,19 @@ export function computeExactGopAfOTL(
       alpha[cur + s] = val + lp[lpRow + S[s]];
     }
   }
-  const fullLL = L === 1 ? alpha[(T - 1) * L] : logaddexp(alpha[(T - 1) * L + L - 1], alpha[(T - 1) * L + L - 2]);
+  const fullLL =
+    L === 1 ? alpha[(T - 1) * L] : logaddexp(alpha[(T - 1) * L + L - 1], alpha[(T - 1) * L + L - 2]);
+
+  if (fullLL <= NEG_INF * 0.5) {
+    return { fullLL: NEG_INF, gopAf };
+  }
 
   if (K === 1) {
     let blankSum = 0;
-    for (let t = 0; t < T; t++) blankSum += lp[t * V + BLANK_ID];
+    for (let t = 0; t < T; t++) blankSum += lp[t * V + blankId];
+    if (blankSum <= NEG_INF * 0.5) {
+      return { fullLL: NEG_INF, gopAf };
+    }
     gopAf[0] = fullLL - blankSum;
     return { fullLL, gopAf };
   }
@@ -120,11 +195,17 @@ export function computeExactGopAfOTL(
   // k = 0
   buf[0] = beta[3];
   for (let t = 1; t < T; t++) buf[t] = alpha[(t - 1) * L] + beta[t * L + 3];
-  gopAf[0] = fullLL - logsumexp(buf);
+  const del0 = logsumexp(buf);
+  gopAf[0] = del0 <= NEG_INF * 0.5 ? 0 : fullLL - del0;
 
   // 0 < k < K - 1
   const bufMid = new Float64Array(Math.max(1, T - 1));
   for (let k = 1; k < K - 1; k++) {
+    if (T <= 1) {
+      gopAf[k] = 0;
+      continue;
+    }
+    bufMid.fill(NEG_INF);
     const distinct = targetIds[k - 1] !== targetIds[k + 1];
     for (let t = 1; t < T; t++) {
       const prevRow = (t - 1) * L;
@@ -133,13 +214,14 @@ export function computeExactGopAfOTL(
         : alpha[prevRow + 2 * k];
       bufMid[t - 1] = pre + beta[t * L + 2 * k + 3];
     }
-    gopAf[k] = fullLL - logsumexp(bufMid);
+    const delK = logsumexp(bufMid);
+    gopAf[k] = delK <= NEG_INF * 0.5 ? 0 : fullLL - delK;
   }
 
   // k = K - 1
   const lastRow = (T - 1) * L;
   const delLast = logaddexp(alpha[lastRow + 2 * K - 3], alpha[lastRow + 2 * K - 2]);
-  gopAf[K - 1] = fullLL - delLast;
+  gopAf[K - 1] = delLast <= NEG_INF * 0.5 ? 0 : fullLL - delLast;
 
   return { fullLL, gopAf };
 }
@@ -149,21 +231,25 @@ export function ctcViterbiAlignTS(
   lp: Float64Array,
   T: number,
   V: number,
-  targetIds: number[],
+  targetIds: readonly number[],
+  blankId: number = BLANK_ID,
 ): Array<[number, number]> {
   const K = targetIds.length;
   if (K === 0) return [];
-  if (T < K) {
+  if (T === 0) {
+    return targetIds.map(() => [0, 0] as [number, number]);
+  }
+  if (minCtcFrames(targetIds) > T) {
     return targetIds.map((_, i) => {
       const s = Math.floor((i * T) / K);
       const e = Math.max(s + 1, Math.floor(((i + 1) * T) / K));
-      return [s, Math.min(T, e)];
+      return [s, Math.min(T, e)] as [number, number];
     });
   }
 
   const L = 2 * K + 1;
   const S = new Int32Array(L);
-  S.fill(BLANK_ID);
+  S.fill(blankId);
   for (let k = 0; k < K; k++) S[2 * k + 1] = targetIds[k];
 
   const dp = new Float64Array(T * L);
@@ -183,7 +269,7 @@ export function ctcViterbiAlignTS(
         best = dp[prev + s - 1];
         src = 1;
       }
-      if (s >= 2 && S[s] !== BLANK_ID && S[s] !== S[s - 2] && dp[prev + s - 2] > best) {
+      if (s >= 2 && S[s] !== blankId && S[s] !== S[s - 2] && dp[prev + s - 2] > best) {
         best = dp[prev + s - 2];
         src = 2;
       }

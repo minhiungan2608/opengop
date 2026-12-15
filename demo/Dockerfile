@@ -5,8 +5,8 @@
 #                alongside pyproject.toml, LICENSE, NOTICE, src/, and demo/.
 FROM node:22-slim AS frontend-builder
 WORKDIR /app/demo/frontend
-COPY demo/frontend/package.json demo/frontend/package-lock.json* ./
-RUN npm ci || npm install
+COPY demo/frontend/package.json demo/frontend/package-lock.json ./
+RUN npm ci
 COPY demo/frontend/ ./
 RUN npm run build
 

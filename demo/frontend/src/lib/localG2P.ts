@@ -243,7 +243,7 @@ export function phonesToIpaWord(phones: readonly string[]): string {
   return out.join("");
 }
 
-type RawLexicon = Record<string, string[]>;
+export type RawLexicon = Record<string, string[]>;
 
 let lexiconCache: RawLexicon | null = null;
 let lexiconPromise: Promise<RawLexicon> | null = null;
@@ -252,11 +252,26 @@ function hasEntry(lexicon: RawLexicon, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(lexicon, key);
 }
 
-function getPrimaryPhones(lexicon: RawLexicon, key: string): string[] | null {
+function getAllVariants(lexicon: RawLexicon, key: string): string[][] | null {
   if (!hasEntry(lexicon, key)) return null;
-  const variants = lexicon[key];
-  if (!variants || variants.length === 0) return null;
-  return variants[0].split(" ").filter(Boolean);
+  const rawVars = lexicon[key];
+  if (!rawVars || rawVars.length === 0) return null;
+  const parsed = rawVars
+    .map((v) => v.split(" ").filter(Boolean))
+    .filter((v) => v.length > 0);
+  return parsed.length > 0 ? parsed : null;
+}
+
+export function mergeExtraVariants(raw: RawLexicon): RawLexicon {
+  for (const [word, extras] of Object.entries(EXTRA_VARIANTS)) {
+    const existing = hasEntry(raw, word) ? raw[word] : (raw[word] = []);
+    for (const variant of extras) {
+      if (!existing.includes(variant)) {
+        existing.push(variant);
+      }
+    }
+  }
+  return raw;
 }
 
 export async function loadLocalCmudict(url?: string): Promise<RawLexicon> {
@@ -287,15 +302,7 @@ export async function loadLocalCmudict(url?: string): Promise<RawLexicon> {
       jsonText = new TextDecoder("utf-8").decode(buf);
     }
 
-    const raw = JSON.parse(jsonText) as RawLexicon;
-    for (const [word, extras] of Object.entries(EXTRA_VARIANTS)) {
-      const existing = hasEntry(raw, word) ? raw[word] : (raw[word] = []);
-      for (const variant of extras) {
-        if (!existing.includes(variant)) {
-          existing.push(variant);
-        }
-      }
-    }
+    const raw = mergeExtraVariants(JSON.parse(jsonText) as RawLexicon);
     lexiconCache = raw;
     return raw;
   })().catch((err) => {
@@ -399,15 +406,15 @@ function ltsFallback(word: string): string[] {
   return fixed;
 }
 
-function lookupMorphological(word: string, lexicon: RawLexicon): string[] | null {
+function lookupMorphological(word: string, lexicon: RawLexicon): string[][] | null {
   // Possessives ("teacher's", "students'")
   if (word.endsWith("'s") && word.length > 2) {
-    const stem = getPrimaryPhones(lexicon, word.slice(0, -2));
-    if (stem) return appendPluralS(stem);
+    const stemVars = getAllVariants(lexicon, word.slice(0, -2));
+    if (stemVars) return stemVars.map((v) => appendPluralS(v));
   }
   if (word.endsWith("'") && word.length > 1) {
-    const stem = getPrimaryPhones(lexicon, word.slice(0, -1));
-    if (stem) return stem;
+    const stemVars = getAllVariants(lexicon, word.slice(0, -1));
+    if (stemVars) return stemVars;
   }
 
   // Hyphenated compounds ("open-minded", "well-known")
@@ -416,38 +423,38 @@ function lookupMorphological(word: string, lexicon: RawLexicon): string[] | null
     if (parts.length >= 2) {
       const merged: string[] = [];
       for (const part of parts) {
-        const direct = getPrimaryPhones(lexicon, part);
+        const direct = getAllVariants(lexicon, part);
         if (direct) {
-          merged.push(...direct);
+          merged.push(...direct[0]);
         } else {
           const morph = lookupMorphological(part, lexicon);
-          merged.push(...(morph ?? ltsFallback(part)));
+          merged.push(...(morph ? morph[0] : ltsFallback(part)));
         }
       }
-      if (merged.length > 0) return merged;
+      if (merged.length > 0) return [merged];
     }
   }
 
   // Regular plural / 3rd-person -ies / -es / -s
   if (word.endsWith("ies") && word.length > 4) {
-    const stem = getPrimaryPhones(lexicon, `${word.slice(0, -3)}y`);
-    if (stem) return appendPluralS(stem);
+    const stemVars = getAllVariants(lexicon, `${word.slice(0, -3)}y`);
+    if (stemVars) return stemVars.map((v) => appendPluralS(v));
   }
   if (word.endsWith("es") && word.length > 3) {
     for (const cand of [word.slice(0, -2), word.slice(0, -1)]) {
-      const stem = getPrimaryPhones(lexicon, cand);
-      if (stem) return appendPluralS(stem);
+      const stemVars = getAllVariants(lexicon, cand);
+      if (stemVars) return stemVars.map((v) => appendPluralS(v));
     }
   }
   if (word.endsWith("s") && word.length > 2) {
-    const stem = getPrimaryPhones(lexicon, word.slice(0, -1));
-    if (stem) return appendPluralS(stem);
+    const stemVars = getAllVariants(lexicon, word.slice(0, -1));
+    if (stemVars) return stemVars.map((v) => appendPluralS(v));
   }
 
   // Regular past -ied / -ed
   if (word.endsWith("ied") && word.length > 4) {
-    const stem = getPrimaryPhones(lexicon, `${word.slice(0, -3)}y`);
-    if (stem) return appendPastEd(stem);
+    const stemVars = getAllVariants(lexicon, `${word.slice(0, -3)}y`);
+    if (stemVars) return stemVars.map((v) => appendPastEd(v));
   }
   if (word.endsWith("ed") && word.length > 3) {
     const candidates = [word.slice(0, -2), word.slice(0, -1)];
@@ -455,8 +462,8 @@ function lookupMorphological(word: string, lexicon: RawLexicon): string[] | null
       candidates.push(word.slice(0, -3));
     }
     for (const cand of candidates) {
-      const stem = getPrimaryPhones(lexicon, cand);
-      if (stem) return appendPastEd(stem);
+      const stemVars = getAllVariants(lexicon, cand);
+      if (stemVars) return stemVars.map((v) => appendPastEd(v));
     }
   }
 
@@ -468,8 +475,8 @@ function lookupMorphological(word: string, lexicon: RawLexicon): string[] | null
       candidates.push(word.slice(0, -4));
     }
     for (const cand of candidates) {
-      const stem = getPrimaryPhones(lexicon, cand);
-      if (stem) return [...stem, "IH0", "NG"];
+      const stemVars = getAllVariants(lexicon, cand);
+      if (stemVars) return stemVars.map((v) => [...v, "IH0", "NG"]);
     }
   }
 
@@ -482,8 +489,8 @@ function lookupMorphological(word: string, lexicon: RawLexicon): string[] | null
         candidates.push(`${stemStr.slice(0, -1)}y`);
       }
       for (const cand of candidates) {
-        const stem = getPrimaryPhones(lexicon, cand);
-        if (stem) return [...stem, ...sufPhones];
+        const stemVars = getAllVariants(lexicon, cand);
+        if (stemVars) return stemVars.map((v) => [...v, ...sufPhones]);
       }
     }
   }
@@ -518,24 +525,25 @@ function expandNumberToken(token: string): string[] {
 
 function lookupWord(word: string, lexicon: RawLexicon): G2PWordPreview {
   const norm = word.replace(/’/g, "'").trim().toLowerCase();
-  let phones: string[];
+  let variants: string[][];
   let source: "cmudict" | "morph" | "lts";
 
-  const direct = getPrimaryPhones(lexicon, norm);
+  const direct = getAllVariants(lexicon, norm);
   if (direct) {
-    phones = direct;
+    variants = direct;
     source = "cmudict";
   } else {
     const morph = lookupMorphological(norm, lexicon);
     if (morph) {
-      phones = morph;
+      variants = morph;
       source = "morph";
     } else {
-      phones = ltsFallback(norm);
+      variants = [ltsFallback(norm)];
       source = "lts";
     }
   }
 
+  const phones = variants[0];
   const basePhones = phones.map((p) => normalizePhone(p));
   const phoneIds = phones.map((p) => phoneToId(p));
   const stressPattern = phones.map((p) => stripStress(p).stress);
@@ -548,6 +556,7 @@ function lookupWord(word: string, lexicon: RawLexicon): G2PWordPreview {
     text: word,
     ipa: phonesToIpaWord(phones),
     phones,
+    variants,
     phone_ids: phoneIds,
     base_phones: basePhones,
     stress_pattern: stressPattern,
@@ -556,11 +565,10 @@ function lookupWord(word: string, lexicon: RawLexicon): G2PWordPreview {
   };
 }
 
-/** Lazily load CMUdict and phonemize an English sentence into `G2PWordPreview[]`. */
-export async function phonemizeLocal(text: string): Promise<G2PWordPreview[]> {
+/** Synchronously phonemize using an already-loaded CMUdict lexicon (browser or Node). */
+export function phonemizeWithLexicon(text: string, lexicon: RawLexicon): G2PWordPreview[] {
   const trimmed = text.trim();
   if (!trimmed) return [];
-  const lexicon = await loadLocalCmudict();
   const tokens = trimmed.match(TOKEN_RE) ?? [];
   const words: G2PWordPreview[] = [];
   for (const tok of tokens) {
@@ -573,4 +581,12 @@ export async function phonemizeLocal(text: string): Promise<G2PWordPreview[]> {
     }
   }
   return words;
+}
+
+/** Lazily load CMUdict and phonemize an English sentence into `G2PWordPreview[]`. */
+export async function phonemizeLocal(text: string): Promise<G2PWordPreview[]> {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  const lexicon = await loadLocalCmudict();
+  return phonemizeWithLexicon(trimmed, lexicon);
 }

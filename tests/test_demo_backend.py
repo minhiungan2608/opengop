@@ -34,13 +34,17 @@ def test_drills_and_g2p_endpoints():
     cats = r_drills.json()["categories"]
     assert "vietnamese_pitfalls" in cats
     assert "minimal_pairs" in cats
-    assert len(cats["vietnamese_pitfalls"][0]["words"]) >= 5
+    first_words = cats["vietnamese_pitfalls"][0]["words"]
+    assert len(first_words) >= 5
+    assert "variants" in first_words[0] and isinstance(first_words[0]["variants"], list)
 
     r_g2p = client.get("/api/g2p", params={"text": "One clear word can change the world."})
     assert r_g2p.status_code == 200
     words = r_g2p.json()["words"]
     assert [w["text"] for w in words] == ["One", "clear", "word", "can", "change", "the", "world"]
     assert "l" in words[-1]["ipa"]
+    the_word = next(w for w in words if w["text"].lower() == "the")
+    assert len(the_word["variants"]) >= 2
 
 
 def test_wasm_hf_repo_resolution_symlinks_corp_and_traversal_blocking(tmp_path: Path, monkeypatch):
@@ -65,6 +69,7 @@ def test_wasm_hf_repo_resolution_symlinks_corp_and_traversal_blocking(tmp_path: 
     monkeypatch.setattr(app_mod, "WASM_MODEL_DIR", tmp_path / "nonexistent_local_models")
     monkeypatch.setattr(app_mod, "wasm_model_dir", None)
     monkeypatch.setattr(app_mod, "wasm_load_error", None)
+    monkeypatch.setattr(app_mod, "_last_wasm_fail_ts", 0.0)
     monkeypatch.delenv("OPENGOP_WASM_MODEL_DIR", raising=False)
     monkeypatch.setenv("OPENGOP_WASM_HF_REPO", "example-org/opengop-distilhubert-int8")
 
@@ -94,3 +99,107 @@ def test_wasm_hf_repo_resolution_symlinks_corp_and_traversal_blocking(tmp_path: 
         assert client.get("/models/distilhubert/tier1_utterance_head.json").status_code == 404
         assert client.get("/models/distilhubert/..%2F..%2Fpyproject.toml").status_code == 404
         assert client.get("/models/distilhubert/subdir/model_config.json").status_code == 404
+
+
+def test_assess_rejects_text_over_1000_chars():
+    """Text > 1000 characters must be rejected with HTTP 422 before model inference."""
+    resp = client.post(
+        "/api/assess",
+        files={"audio": ("sample.wav", b"RIFF0000WAVE", "audio/wav")},
+        data={"text": "a" * 1001},
+    )
+    assert resp.status_code == 422
+
+
+def test_assess_rejects_audio_over_25mb_streamed():
+    """Audio uploads exceeding 25 MB must be rejected with HTTP 413."""
+    oversized = b"\x00" * (25 * 1024 * 1024 + 1024)
+    resp = client.post(
+        "/api/assess",
+        files={"audio": ("huge.wav", oversized, "audio/wav")},
+        data={"text": "hello world"},
+    )
+    assert resp.status_code == 413
+
+
+def test_health_never_leaks_local_paths(tmp_path: Path, monkeypatch):
+    """Error messages in /api/health must never expose absolute local filesystem paths."""
+    missing_model = tmp_path / "missing_hubert"
+    missing_wasm = tmp_path / "missing_wasm"
+
+    monkeypatch.setattr(app_mod, "DEFAULT_MODEL_DIR", missing_model)
+    monkeypatch.setattr(app_mod, "WASM_MODEL_DIR", missing_wasm)
+    monkeypatch.setattr(app_mod, "assessor", None)
+    monkeypatch.setattr(app_mod, "load_error", None)
+    monkeypatch.setattr(app_mod, "wasm_model_dir", None)
+    monkeypatch.setattr(app_mod, "wasm_load_error", None)
+    monkeypatch.setattr(app_mod, "_last_model_fail_ts", 0.0)
+    monkeypatch.setattr(app_mod, "_last_wasm_fail_ts", 0.0)
+    monkeypatch.delenv("OPENGOP_MODEL_DIR", raising=False)
+    monkeypatch.delenv("OPENGOP_HF_REPO", raising=False)
+    monkeypatch.delenv("OPENGOP_WASM_MODEL_DIR", raising=False)
+    monkeypatch.delenv("OPENGOP_WASM_HF_REPO", raising=False)
+
+    resp = client.get("/api/health")
+    assert resp.status_code == 200
+    payload_str = json.dumps(resp.json())
+    assert "/home/" not in payload_str
+    assert str(REPO_ROOT) not in payload_str
+    assert str(tmp_path) not in payload_str
+
+    # Also test when from_local raises an error containing a local path
+    broken_dir = tmp_path / "broken_model"
+    broken_dir.mkdir()
+    (broken_dir / "model_config.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(app_mod, "DEFAULT_MODEL_DIR", broken_dir)
+    monkeypatch.setattr(app_mod, "_last_model_fail_ts", 0.0)
+
+    with patch.object(
+        app_mod.PronunciationAssessor,
+        "from_local",
+        side_effect=RuntimeError(f"cannot open {broken_dir}/secret.onnx"),
+    ):
+        resp2 = client.get("/api/health")
+        assert resp2.status_code == 200
+        payload_str2 = json.dumps(resp2.json())
+        assert "/home/" not in payload_str2
+        assert str(REPO_ROOT) not in payload_str2
+        assert str(broken_dir) not in payload_str2
+
+
+def test_failed_wasm_download_cached_during_cooldown(tmp_path: Path, monkeypatch):
+    """A failed HF snapshot_download must be cached during OPENGOP_LOAD_RETRY_SEC cooldown."""
+    monkeypatch.setattr(app_mod, "WASM_MODEL_DIR", tmp_path / "nonexistent_wasm")
+    monkeypatch.setattr(app_mod, "wasm_model_dir", None)
+    monkeypatch.setattr(app_mod, "wasm_load_error", None)
+    monkeypatch.setattr(app_mod, "_last_wasm_fail_ts", 0.0)
+    monkeypatch.delenv("OPENGOP_WASM_MODEL_DIR", raising=False)
+    monkeypatch.setenv("OPENGOP_WASM_HF_REPO", "example-org/broken-wasm-repo")
+    monkeypatch.setenv("OPENGOP_LOAD_RETRY_SEC", "60.0")
+
+    with patch(
+        "huggingface_hub.snapshot_download",
+        side_effect=RuntimeError("network unreachable"),
+    ) as mock_dl:
+        r1 = client.get("/api/health")
+        assert r1.status_code == 200
+        assert r1.json()["wasm_bundle_ready"] is False
+        assert mock_dl.call_count == 1
+
+        # Second immediate call must honor cooldown and NOT call snapshot_download again
+        r2 = client.get("/api/health")
+        assert r2.status_code == 200
+        assert r2.json()["wasm_bundle_ready"] is False
+        assert mock_dl.call_count == 1
+
+
+def test_default_cors_blocks_arbitrary_origin():
+    """Default CORS policy must not reflect arbitrary evil origins or return '*'."""
+    evil_resp = client.get("/api/health", headers={"Origin": "https://evil.example"})
+    assert evil_resp.status_code == 200
+    acao = evil_resp.headers.get("access-control-allow-origin")
+    assert acao is None or (acao != "*" and acao != "https://evil.example")
+
+    ok_resp = client.get("/api/health", headers={"Origin": "http://localhost:5173"})
+    assert ok_resp.status_code == 200
+    assert ok_resp.headers.get("access-control-allow-origin") == "http://localhost:5173"
