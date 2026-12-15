@@ -1,10 +1,21 @@
 /**
  * 100% Client-Side Browser WASM Inference Engine (ONNX Runtime Web + Cache API).
  * Runs `opengop-distilhubert-int8` locally inside the user's browser — zero audio sent to any server!
+ * Works identically with or without COOP/COEP headers (multi-threaded SIMD when crossOriginIsolated,
+ * single-threaded SIMD on static hosts such as Hugging Face Static Spaces).
  */
 
-import * as ort from "onnxruntime-web";
-import type { AssessmentResult, G2PWordPreview, PhonemeResult, PronunciationStatus, WordResult } from "../types";
+import * as ort from "onnxruntime-web/wasm";
+import type {
+  AssessmentResult,
+  CoachingTip,
+  G2PWordPreview,
+  PhonemeResult,
+  PronunciationStatus,
+  WordResult,
+} from "../types";
+import { arpaToIpa, normalizePhone, phoneToId, stripStress } from "../lib/localG2P";
+import { generateLocalPhonemeTip, generateLocalStressTip } from "../lib/localCoach";
 import {
   ARPABET_39,
   BLANK_ID,
@@ -58,23 +69,87 @@ function normalizeRmsAndStandardize(pcm: Float32Array): Float32Array {
   return out;
 }
 
-async function fetchCachedArrayBuffer(url: string, onProgress?: (msg: string) => void): Promise<ArrayBuffer> {
-  if ("caches" in window) {
-    const cache = await caches.open(CACHE_NAME);
-    const hit = await cache.match(url);
-    if (hit) {
-      onProgress?.(`Loaded cached ${url.split("/").pop()}`);
-      return await hit.arrayBuffer();
-    }
-    onProgress?.(`Downloading ${url.split("/").pop()} (cached locally after first run)...`);
-    const resp = await fetch(url);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${url}`);
-    await cache.put(url, resp.clone());
-    return await resp.arrayBuffer();
-  }
+async function fetchWithProgress(
+  url: string,
+  fileLabel: string,
+  onProgress?: (msg: string) => void,
+): Promise<ArrayBuffer> {
+  onProgress?.(`Downloading ${fileLabel} (cached locally after first run)...`);
   const resp = await fetch(url);
   if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${url}`);
-  return await resp.arrayBuffer();
+
+  const totalBytes = Number(resp.headers.get("content-length") ?? "0");
+  if (!resp.body || !Number.isFinite(totalBytes) || totalBytes <= 0) {
+    return await resp.arrayBuffer();
+  }
+
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  let lastReportedMb = -1;
+  const totalMb = (totalBytes / (1024 * 1024)).toFixed(1);
+
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      received += value.byteLength;
+      const curMb = Math.floor(received / (2 * 1024 * 1024));
+      if (curMb !== lastReportedMb) {
+        lastReportedMb = curMb;
+        const doneMb = (received / (1024 * 1024)).toFixed(1);
+        onProgress?.(`Downloading ${fileLabel} (${doneMb} / ${totalMb} MB)...`);
+      }
+    }
+  }
+
+  const merged = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged.buffer;
+}
+
+async function fetchCachedArrayBuffer(
+  url: string,
+  onProgress?: (msg: string) => void,
+): Promise<ArrayBuffer> {
+  const fileLabel = url.split("/").pop() ?? "model.onnx";
+
+  let cache: Cache | null = null;
+  if (typeof caches !== "undefined") {
+    try {
+      cache = await caches.open(CACHE_NAME);
+      const hit = await cache.match(url);
+      if (hit) {
+        onProgress?.(`Loaded cached ${fileLabel}`);
+        return await hit.arrayBuffer();
+      }
+    } catch {
+      // Cache API may be unavailable in strict third-party iframe / private browsing contexts
+      cache = null;
+    }
+  }
+
+  const buf = await fetchWithProgress(url, fileLabel, onProgress);
+
+  if (cache) {
+    try {
+      await cache.put(
+        url,
+        new Response(buf, {
+          headers: { "Content-Type": "application/octet-stream" },
+        }),
+      );
+    } catch {
+      // Ignore quota / storage-partitioning errors cleanly
+    }
+  }
+
+  return buf;
 }
 
 export class BrowserWasmAssessor {
@@ -83,29 +158,69 @@ export class BrowserWasmAssessor {
   private loadedBaseUrl: string | null = null;
 
   async ensureLoaded(baseUrl: string, onProgress?: (msg: string) => void): Promise<void> {
-    if (this.encSess && this.loadedBaseUrl === baseUrl) return;
+    const cleanBase = baseUrl.replace(/\/+$/, "");
+    if (this.encSess && this.loadedBaseUrl === cleanBase) return;
+
     const canThread = typeof SharedArrayBuffer !== "undefined" && Boolean(self.crossOriginIsolated);
-    ort.env.wasm.wasmPaths = "/ort/";
+    ort.env.wasm.wasmPaths = new URL("./ort/", window.location.href).href;
     ort.env.wasm.numThreads = canThread ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
     ort.env.wasm.simd = true;
 
-    const encBuf = await fetchCachedArrayBuffer(`${baseUrl}/encoder_ctc_superb_int8.onnx`, onProgress);
+    const encBuf = await fetchCachedArrayBuffer(`${cleanBase}/encoder_ctc_superb_int8.onnx`, onProgress);
     onProgress?.("Compiling ONNX INT8 WebAssembly session...");
     this.encSess = await ort.InferenceSession.create(encBuf, { executionProviders: ["wasm"] });
 
     try {
-      const goptBuf = await fetchCachedArrayBuffer(`${baseUrl}/mini_gopt_scorer.onnx`, onProgress);
+      const goptBuf = await fetchCachedArrayBuffer(`${cleanBase}/mini_gopt_scorer.onnx`, onProgress);
       this.goptSess = await ort.InferenceSession.create(goptBuf, { executionProviders: ["wasm"] });
     } catch {
       this.goptSess = null;
     }
-    this.loadedBaseUrl = baseUrl;
+
+    this.loadedBaseUrl = cleanBase;
     onProgress?.("Local WASM engine ready");
   }
 
-  async assessLocal(pcm16k: Float32Array, text: string, wordsPreview: G2PWordPreview[]): Promise<AssessmentResult> {
+  async assessLocal(
+    pcm16k: Float32Array,
+    text: string,
+    wordsPreview: G2PWordPreview[],
+  ): Promise<AssessmentResult> {
     if (!this.encSess) throw new Error("WASM engine not initialized");
     const t0 = performance.now();
+
+    const targetIds: number[] = [];
+    const resolvedWords = wordsPreview.map((w) => {
+      const ids =
+        w.phone_ids && w.phone_ids.length === w.phones.length
+          ? w.phone_ids
+          : w.phones.map((p) => phoneToId(p));
+      const basePhones =
+        w.base_phones && w.base_phones.length === w.phones.length
+          ? w.base_phones
+          : w.phones.map((p) => normalizePhone(p));
+      const stressPattern =
+        w.stress_pattern && w.stress_pattern.length === w.phones.length
+          ? w.stress_pattern
+          : w.phones.map((p) => stripStress(p).stress);
+      targetIds.push(...ids);
+      return { ...w, phone_ids: ids, base_phones: basePhones, stress_pattern: stressPattern };
+    });
+
+    const K = targetIds.length;
+    if (K === 0) {
+      return {
+        text,
+        mode: "browser_wasm_local",
+        model_name: "opengop-distilhubert-int8 (WASM)",
+        duration_sec: Math.round((pcm16k.length / 16000) * 100) / 100,
+        latency_ms: Math.round((performance.now() - t0) * 10) / 10,
+        utterance: { accuracy: 0, fluency: 0, prosody: 0, total: 0, completeness: 0 },
+        words: [],
+        tips: [],
+        meta: { execution: "100% browser WASM (zero server audio)" },
+      };
+    }
 
     const inp = normalizeRmsAndStandardize(pcm16k);
     const encOut = await this.encSess.run({
@@ -120,14 +235,8 @@ export class BrowserWasmAssessor {
     const embData = embTensor.data as Float32Array;
 
     const lp = logSoftmax2D(ctcData, T, VOCAB_SIZE);
-    const targetIds: number[] = [];
-    for (const w of wordsPreview) {
-      if (w.phone_ids) targetIds.push(...w.phone_ids);
-    }
-
     const spans = ctcViterbiAlignTS(lp, T, VOCAB_SIZE, targetIds);
     const { gopAf } = computeExactGopAfOTL(lp, T, VOCAB_SIZE, targetIds);
-    const K = targetIds.length;
 
     const pf = new Float32Array(K * PHONE_FEATURE_DIM);
     const pe = new Float32Array(K * D);
@@ -143,7 +252,7 @@ export class BrowserWasmAssessor {
     }> = [];
 
     let cursor = 0;
-    for (const w of wordsPreview) {
+    for (const w of resolvedWords) {
       const nW = w.phones.length;
       for (let li = 0; li < nW; li++) {
         const k = cursor++;
@@ -212,7 +321,7 @@ export class BrowserWasmAssessor {
         pf[pfOff + 43] = blankRatio;
         pf[pfOff + 44] = Math.log1p(durMs / 100);
         pf[pfOff + 45 + posIdx] = 1.0;
-        const st = w.stress_pattern?.[li] ?? -1;
+        const st = w.stress_pattern[li] ?? -1;
         pf[pfOff + 51] = st === 1 ? 1.0 : st === 2 ? 0.5 : 0.0;
 
         const zs = isDeleted
@@ -241,7 +350,11 @@ export class BrowserWasmAssessor {
     }
 
     let phoneScores = Float32Array.from(alignedMeta.map((m) => m.zsScore));
-    let uttArr = [0, 0, 0, 0, 10];
+    let stressProbs: Float32Array | null = null;
+    const completenessFallback =
+      (alignedMeta.reduce((acc, m) => acc + (m.isDeleted ? 0 : 1), 0) / Math.max(1, K)) * 10;
+    let uttArr = [0, 0, 0, 0, completenessFallback];
+
     if (this.goptSess && K > 0) {
       const gOut = await this.goptSess.run({
         phone_features: new ort.Tensor("float32", pf, [1, K, PHONE_FEATURE_DIM]),
@@ -249,20 +362,40 @@ export class BrowserWasmAssessor {
         phone_ids: new ort.Tensor("int64", pid, [1, K]),
       });
       phoneScores = new Float32Array(gOut["phone_scores"].data as Float32Array);
+      const stressTensor = gOut["word_stress_logits"];
+      if (stressTensor) {
+        const rawStress = stressTensor.data as Float32Array;
+        stressProbs = new Float32Array(rawStress.length);
+        for (let i = 0; i < rawStress.length; i++) {
+          const clamped = Math.max(-20, Math.min(20, rawStress[i]));
+          stressProbs[i] = 1 / (1 + Math.exp(-clamped));
+        }
+      }
       const uRaw = gOut["utt_scores"].data as Float32Array;
-      uttArr = [uRaw[0], uRaw[1], uRaw[2], uRaw[3], uRaw[4]];
+      uttArr = [
+        uRaw[0],
+        uRaw[1],
+        uRaw[2],
+        uRaw[3],
+        uRaw.length > 4 ? uRaw[4] : completenessFallback,
+      ];
     } else {
       const avg = (phoneScores.reduce((a, b) => a + b, 0) / Math.max(1, K)) * 5;
-      uttArr = [avg, avg, avg, avg, 10];
+      uttArr = [avg, avg, avg, avg, completenessFallback];
     }
 
     const wordsOut: WordResult[] = [];
+    const allTips: CoachingTip[] = [];
     let c2 = 0;
-    for (const w of wordsPreview) {
+
+    for (const w of resolvedWords) {
       const phList: PhonemeResult[] = [];
+      const wTips: CoachingTip[] = [];
       let sumP = 0;
       let minP = 2;
+      let stressProbSum = 0;
       const nW = w.phones.length;
+
       for (let li = 0; li < nW; li++) {
         const k = c2++;
         const meta = alignedMeta[k];
@@ -272,11 +405,13 @@ export class BrowserWasmAssessor {
         }
         sumP += sc;
         if (sc < minP) minP = sc;
+        if (stressProbs) stressProbSum += stressProbs[k];
+
         const sc100 = Math.round(sc * 500) / 10;
-        phList.push({
+        const phoneRes: PhonemeResult = {
           phone: w.phones[li],
-          base_phone: w.base_phones?.[li] ?? w.phones[li].replace(/[012]$/, ""),
-          ipa: w.base_phones?.[li]?.toLowerCase() ?? w.phones[li].toLowerCase(),
+          base_phone: w.base_phones[li],
+          ipa: arpaToIpa(w.phones[li]),
           position: nW === 1 ? "single" : li === 0 ? "initial" : li === nW - 1 ? "final" : "medial",
           start_ms: meta.startMs,
           end_ms: meta.endMs,
@@ -287,10 +422,28 @@ export class BrowserWasmAssessor {
           competing_phone: meta.competingPhone,
           lpr: Math.round(meta.lpr * 1000) / 1000,
           gop_af: Math.round(meta.gopAf * 1000) / 1000,
-        });
+        };
+        phList.push(phoneRes);
+
+        if (sc < 1.35 || meta.isDeleted) {
+          wTips.push(generateLocalPhonemeTip(w.text, phoneRes));
+        }
       }
+
       const wScore10 = Math.max(0, Math.min(10, (0.75 * (sumP / Math.max(1, nW)) + 0.25 * minP) * 5));
       const wScore100 = Math.round(wScore10 * 100) / 10;
+
+      let stressOk = true;
+      if (w.num_syllables >= 2 && stressProbs && nW > 0) {
+        const meanStressProb = stressProbSum / nW;
+        stressOk = meanStressProb >= 0.45;
+      }
+      if (!stressOk) {
+        wTips.push(generateLocalStressTip(w.text, w.ipa));
+      }
+
+      allTips.push(...wTips.slice(0, 2));
+
       wordsOut.push({
         text: w.text,
         ipa: w.ipa,
@@ -299,10 +452,10 @@ export class BrowserWasmAssessor {
         score_0_10: Math.round(wScore10 * 100) / 100,
         score_100: wScore100,
         status: scoreToStatus(wScore100),
-        stress_ok: true,
-        stress_score: 10,
+        stress_ok: stressOk,
+        stress_score: stressOk ? 10 : 5,
         phonemes: phList,
-        tips: [],
+        tips: wTips,
       });
     }
 
@@ -320,8 +473,11 @@ export class BrowserWasmAssessor {
         completeness: Math.round(Math.max(0, Math.min(10, uttArr[4])) * 100) / 100,
       },
       words: wordsOut,
-      tips: [],
-      meta: { execution: "100% browser WASM (zero server audio)" },
+      tips: allTips,
+      meta: {
+        execution: "100% browser WASM (zero server audio)",
+        threaded_simd: Boolean(self.crossOriginIsolated),
+      },
     };
   }
 }

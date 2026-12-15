@@ -1,8 +1,8 @@
 ---
 title: OpenGOP — Open-Source English Pronunciation Assessment
 emoji: 🎙️
-colorFrom: teal
-colorTo: slate
+colorFrom: green
+colorTo: gray
 sdk: docker
 app_port: 7860
 pinned: false

@@ -50,6 +50,8 @@ AGENTS.md
 # Frontend
 demo/frontend/node_modules/
 demo/frontend/dist/
+demo/frontend/public/static/
+demo/frontend/public/api/
 *.tsbuildinfo
 
 # OS / IDE

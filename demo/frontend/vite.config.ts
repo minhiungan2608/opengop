@@ -6,8 +6,6 @@ import tailwindcss from "@tailwindcss/vite";
 
 const ORT_DIST_DIR = path.resolve(__dirname, "node_modules/onnxruntime-web/dist");
 const ORT_RUNTIME_FILES = [
-  "ort-wasm-simd-threaded.jsep.mjs",
-  "ort-wasm-simd-threaded.jsep.wasm",
   "ort-wasm-simd-threaded.mjs",
   "ort-wasm-simd-threaded.wasm",
 ];
@@ -43,9 +41,16 @@ function ortWasmAssetsPlugin(): Plugin {
 }
 
 export default defineConfig({
+  base: "./",
   plugins: [react(), tailwindcss(), ortWasmAssetsPlugin()],
+  resolve: {
+    alias: {
+      // Use external-WASM build so Vite does not duplicate the 15 MB .wasm binary inside dist/assets/
+      "onnxruntime-web/wasm": path.resolve(ORT_DIST_DIR, "ort.wasm.min.mjs"),
+    },
+  },
   optimizeDeps: {
-    exclude: ["onnxruntime-web"],
+    exclude: ["onnxruntime-web", "onnxruntime-web/wasm"],
   },
   server: {
     port: 5173,

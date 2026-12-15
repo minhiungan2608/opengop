@@ -32,9 +32,15 @@ import {
   type RecordedAudio,
 } from "./lib/audioRecorder";
 import { BrowserWasmAssessor } from "./wasm/wasmEngine";
+import { phonemizeLocal } from "./lib/localG2P";
 
 type ModeKey = "vietnamese_pitfalls" | "minimal_pairs" | "ielts_style" | "custom";
 type EngineMode = "server_cpu" | "browser_wasm";
+type RuntimeMode = "detecting" | "fastapi" | "static";
+
+const DEFAULT_STATIC_WASM_MODEL_URL =
+  import.meta.env.VITE_WASM_MODEL_BASE_URL?.trim() ||
+  "https://huggingface.co/hoangkhaiminh/opengop-distilhubert-int8/resolve/main";
 
 const MODE_META: Record<ModeKey, { labelVi: string; labelEn: string }> = {
   vietnamese_pitfalls: { labelVi: "Bẫy phát âm Việt", labelEn: "Vietnamese L1 Pitfalls" },
@@ -70,6 +76,7 @@ export default function App() {
   const [dark, setDark] = useState(false);
   const [lang, setLang] = useState<"vi" | "en">("vi");
   const [engineMode, setEngineMode] = useState<EngineMode>("server_cpu");
+  const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>("detecting");
   const [health, setHealth] = useState<HealthInfo | null>(null);
 
   const [mode, setMode] = useState<ModeKey>("vietnamese_pitfalls");
@@ -100,34 +107,124 @@ export default function App() {
     document.documentElement.classList.toggle("dark", dark);
   }, [dark]);
 
+  // Auto-detect FastAPI Docker backend vs 100% client-side Static WASM Space
   useEffect(() => {
-    fetch("/api/health")
-      .then((r) => r.json())
-      .then((d: HealthInfo) => setHealth(d))
-      .catch(() => setHealth(null));
+    let active = true;
 
-    fetch("/api/drills")
-      .then((r) => r.json())
-      .then((d) => setDrills(d.categories ?? {}))
-      .catch(() => {});
+    async function bootstrap() {
+      let backendHealth: HealthInfo | null = null;
+      if (import.meta.env.VITE_STATIC_MODE !== "true") {
+        try {
+          const resp = await fetch(new URL("./api/health", window.location.href).href, {
+            headers: { Accept: "application/json" },
+          });
+          if (resp.ok) {
+            const ctype = (resp.headers.get("content-type") ?? "").toLowerCase();
+            if (ctype.includes("application/json")) {
+              const parsed = (await resp.json()) as HealthInfo & { mode?: string };
+              if (
+                parsed &&
+                (parsed.status === "ready" || parsed.status === "no_model") &&
+                parsed.mode !== "static_wasm"
+              ) {
+                backendHealth = parsed;
+              }
+            }
+          }
+        } catch {
+          backendHealth = null;
+        }
+      }
+
+      if (!active) return;
+
+      if (backendHealth) {
+        setRuntimeMode("fastapi");
+        setHealth(backendHealth);
+        try {
+          const r = await fetch("/api/drills");
+          if (r.ok && active) {
+            const d = await r.json();
+            setDrills(d.categories ?? {});
+          }
+        } catch {
+          // Ignore transient drills fetch error
+        }
+      } else {
+        setRuntimeMode("static");
+        setEngineMode("browser_wasm");
+        let staticModelUrl = DEFAULT_STATIC_WASM_MODEL_URL;
+        if (!import.meta.env.VITE_WASM_MODEL_BASE_URL) {
+          try {
+            const localCfg = await fetch(
+              new URL("./models/distilhubert/model_config.json", window.location.href).href,
+              { method: "HEAD" },
+            );
+            if (localCfg.ok) {
+              staticModelUrl = new URL("./models/distilhubert", window.location.href).href;
+            }
+          } catch {
+            // Keep HF Hub fallback
+          }
+        }
+        if (!active) return;
+        setHealth({
+          status: "ready",
+          model_name: "opengop-distilhubert-int8",
+          backbone: "ntu-spml/distilhubert",
+          license: "Apache-2.0",
+          wasm_bundle_ready: true,
+          wasm_model_base_url: staticModelUrl,
+          error: null,
+        });
+        try {
+          const r = await fetch(new URL("./static/drills.json", window.location.href).href);
+          if (r.ok && active) {
+            const d = await r.json();
+            setDrills(d.categories ?? {});
+          }
+        } catch {
+          // Ignore drills load error
+        }
+      }
+    }
+
+    void bootstrap();
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Debounced live IPA preview for Custom Sentence mode
   useEffect(() => {
-    if (mode !== "custom") return;
+    if (mode !== "custom" || runtimeMode === "detecting") return;
     const trimmed = customText.trim();
     if (!trimmed) {
       setCustomPreview([]);
       return;
     }
+    let cancelled = false;
     const timer = window.setTimeout(() => {
-      fetch(`/api/g2p?text=${encodeURIComponent(trimmed)}`)
-        .then((r) => r.json())
-        .then((d) => setCustomPreview(d.words ?? []))
-        .catch(() => {});
-    }, 240);
-    return () => window.clearTimeout(timer);
-  }, [mode, customText]);
+      if (runtimeMode === "static") {
+        void phonemizeLocal(trimmed)
+          .then((words) => {
+            if (!cancelled) setCustomPreview(words);
+          })
+          .catch(() => {});
+      } else {
+        fetch(`/api/g2p?text=${encodeURIComponent(trimmed)}`)
+          .then((r) => r.json())
+          .then((d) => {
+            if (!cancelled) setCustomPreview(d.words ?? []);
+          })
+          .catch(() => {});
+      }
+    }, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [mode, customText, runtimeMode]);
 
   // Recording timer
   useEffect(() => {
@@ -176,20 +273,45 @@ export default function App() {
     setSelectedWordIdx(null);
 
     try {
-      if (engineMode === "browser_wasm") {
-        if (!health?.wasm_bundle_ready || !health.wasm_model_base_url) {
+      if (engineMode === "browser_wasm" || runtimeMode === "static") {
+        const wasmBaseUrl =
+          health?.wasm_model_base_url ||
+          (runtimeMode === "static" ? DEFAULT_STATIC_WASM_MODEL_URL : null);
+        if (!wasmBaseUrl || (runtimeMode === "fastapi" && !health?.wasm_bundle_ready)) {
           throw new Error(
             lang === "vi"
               ? "Chưa cấu hình gói DistilHuBERT WASM trên server (hãy chuyển sang CPU ONNX INT8 hoặc cấu hình biến OPENGOP_WASM_HF_REPO)."
               : "DistilHuBERT WASM bundle is not configured on this server. Switch to CPU ONNX INT8 or set OPENGOP_WASM_HF_REPO.",
           );
         }
-        setStatusMessage(lang === "vi" ? "Đang nạp mô hình WASM cục bộ..." : "Loading local WASM engine...");
-        const g2pRes = await fetch(`/api/g2p?text=${encodeURIComponent(activeText)}`).then((r) => r.json());
+
+        let wordsPreview: G2PWordPreview[];
+        if (runtimeMode === "static") {
+          const drillHasFullG2P =
+            mode !== "custom" &&
+            activeDrill !== null &&
+            activeDrill.words.length > 0 &&
+            activeDrill.words.every((w) => w.phone_ids && w.phone_ids.length > 0);
+          if (drillHasFullG2P) {
+            wordsPreview = activeDrill.words;
+          } else {
+            setStatusMessage(
+              lang === "vi"
+                ? "Đang phân tích âm vị CMUdict cục bộ..."
+                : "Phonemizing locally via BSD CMUdict...",
+            );
+            wordsPreview = await phonemizeLocal(activeText);
+          }
+        } else {
+          setStatusMessage(lang === "vi" ? "Đang nạp mô hình WASM cục bộ..." : "Loading local WASM engine...");
+          const g2pRes = await fetch(`/api/g2p?text=${encodeURIComponent(activeText)}`).then((r) => r.json());
+          wordsPreview = g2pRes.words ?? [];
+        }
+
         if (!wasmRef.current) wasmRef.current = new BrowserWasmAssessor();
-        await wasmRef.current.ensureLoaded(health.wasm_model_base_url, (m) => setStatusMessage(m));
+        await wasmRef.current.ensureLoaded(wasmBaseUrl, (m) => setStatusMessage(m));
         setStatusMessage(lang === "vi" ? "Đang chấm 100% trong trình duyệt..." : "Scoring locally in browser...");
-        const res = await wasmRef.current.assessLocal(audio.pcm16k, activeText, g2pRes.words ?? []);
+        const res = await wasmRef.current.assessLocal(audio.pcm16k, activeText, wordsPreview);
         setResult(res);
         const firstIssue = res.words.findIndex((w) => w.status !== "good");
         setSelectedWordIdx(firstIssue >= 0 ? firstIssue : 0);
@@ -305,12 +427,22 @@ export default function App() {
             >
               <button
                 type="button"
-                onClick={() => setEngineMode("server_cpu")}
-                className="px-2.5 py-1 rounded-md flex items-center gap-1.5 font-medium transition-colors cursor-pointer"
+                disabled={runtimeMode === "static"}
+                onClick={() => {
+                  if (runtimeMode !== "static") setEngineMode("server_cpu");
+                }}
+                className={`px-2.5 py-1 rounded-md flex items-center gap-1.5 font-medium transition-colors ${
+                  runtimeMode === "static" ? "opacity-45 cursor-not-allowed" : "cursor-pointer"
+                }`}
                 style={
-                  engineMode === "server_cpu"
+                  engineMode === "server_cpu" && runtimeMode !== "static"
                     ? { backgroundColor: "var(--bg-panel)", color: "var(--ink)" }
                     : { color: "var(--ink-muted)" }
+                }
+                title={
+                  runtimeMode === "static"
+                    ? "Server CPU mode available when self-hosting Docker"
+                    : "Score on server with HuBERT-Base ONNX INT8"
                 }
               >
                 <Cpu className="w-3.5 h-3.5" />
@@ -321,12 +453,12 @@ export default function App() {
                 onClick={() => setEngineMode("browser_wasm")}
                 className="px-2.5 py-1 rounded-md flex items-center gap-1.5 font-medium transition-colors cursor-pointer"
                 style={
-                  engineMode === "browser_wasm"
+                  engineMode === "browser_wasm" || runtimeMode === "static"
                     ? { backgroundColor: "var(--bg-panel)", color: "var(--accent)" }
                     : { color: "var(--ink-muted)" }
                 }
                 title={
-                  health?.wasm_bundle_ready
+                  health?.wasm_bundle_ready || runtimeMode === "static"
                     ? "Run 100% locally in browser — zero audio sent to server"
                     : "Requires models/opengop-distilhubert-int8"
                 }
@@ -399,18 +531,33 @@ export default function App() {
             })}
           </div>
 
-          {health && (
-            <div className="text-xs font-mono-phonetic flex items-center gap-2" style={{ color: "var(--ink-muted)" }}>
-              <span
-                className="w-2 h-2 rounded-full"
-                style={{ backgroundColor: health.status === "ready" ? "var(--good-ink)" : "var(--fair-ink)" }}
-              />
-              {health.status === "ready"
-                ? `${health.model_name} ready`
-                : lang === "vi"
-                  ? "Chưa gắn model ONNX cục bộ"
-                  : "Local ONNX model not mounted"}
+          {runtimeMode === "static" ? (
+            <div
+              className="text-xs font-mono-phonetic inline-flex items-center gap-2 px-2.5 py-1 rounded-full border"
+              style={{
+                color: "var(--accent)",
+                borderColor: "var(--border)",
+                backgroundColor: "var(--bg-panel)",
+              }}
+              data-testid="static-wasm-status-pill"
+            >
+              <span className="w-2 h-2 rounded-full" style={{ backgroundColor: "var(--good-ink)" }} />
+              Browser WASM · 100% On-Device · DistilHuBERT INT8
             </div>
+          ) : (
+            health && (
+              <div className="text-xs font-mono-phonetic flex items-center gap-2" style={{ color: "var(--ink-muted)" }}>
+                <span
+                  className="w-2 h-2 rounded-full"
+                  style={{ backgroundColor: health.status === "ready" ? "var(--good-ink)" : "var(--fair-ink)" }}
+                />
+                {health.status === "ready"
+                  ? `${health.model_name} ready`
+                  : lang === "vi"
+                    ? "Chưa gắn model ONNX cục bộ"
+                    : "Local ONNX model not mounted"}
+              </div>
+            )
           )}
         </div>
 
